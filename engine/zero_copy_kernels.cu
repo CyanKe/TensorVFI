@@ -1,0 +1,1847 @@
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+extern "C" __global__ void init_rife_static(float* input, int height, int width) {
+    const int plane = height * width;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= plane) return;
+    const int x = idx % width;
+    const int y = idx / width;
+    const float inv_w = 1.0f / (width - 1);
+    const float inv_h = 1.0f / (height - 1);
+    input[6 * plane + idx] = 0.5f;
+    input[7 * plane + idx] = 2.0f * x * inv_w - 1.0f;
+    input[8 * plane + idx] = 2.0f * y * inv_h - 1.0f;
+    input[9 * plane + idx] = 2.0f * inv_w;
+    input[10 * plane + idx] = 2.0f * inv_h;
+}
+
+extern "C" __global__ void pack_rgb_float(
+    float* input,
+    const unsigned char* r,
+    const unsigned char* g,
+    const unsigned char* b,
+    int width, int height, int padded_height, int pitch, int dst_plane_offset) {
+    const int plane = padded_height * width;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= plane) return;
+    const int x = idx % width;
+    const int y = idx / width;
+    float rv = 0.0f, gv = 0.0f, bv = 0.0f;
+    if (y < height) {
+        const int src = y * pitch + x;
+        rv = r[src] * (1.0f / 255.0f);
+        gv = g[src] * (1.0f / 255.0f);
+        bv = b[src] * (1.0f / 255.0f);
+    }
+    input[(dst_plane_offset + 0) * plane + idx] = rv;
+    input[(dst_plane_offset + 1) * plane + idx] = gv;
+    input[(dst_plane_offset + 2) * plane + idx] = bv;
+}
+
+__device__ __forceinline__ unsigned char clamp_u8(float value) {
+    // 必须四舍五入：直接强转是截断，平均会吃掉 0.5 个码值，
+    // 插值帧就会比原帧暗半个码值（色阶断层 / 交替闪烁的来源）。
+    return (unsigned char)__float2int_rn(min(255.0f, max(0.0f, value)));
+}
+
+__device__ __forceinline__ float clamp01(float value) {
+    return min(1.0f, max(0.0f, value));
+}
+
+__device__ __forceinline__ float clamp_range(float value, float low, float high) {
+    return min(high, max(low, value));
+}
+
+__device__ __forceinline__ void yuv_from_rgb(float r, float g, float b,
+                                              unsigned char& yy,
+                                              float& uu, float& vv) {
+    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    yy = clamp_u8(16.0f + 219.0f * y);
+    uu = (b - y) / 1.8556f;
+    vv = (r - y) / 1.5748f;
+}
+
+/* Convert R'G'B' in [0,1] to Y'CbCr with selectable matrix and range. */
+__device__ __forceinline__ void rgb_to_yuv_params(
+    float r, float g, float b, float kr, float kb, int full_range, float maxv,
+    float& yy, float& uu, float& vv) {
+    const float kg = 1.0f - kr - kb;
+    const float y = kr * r + kg * g + kb * b;
+    const float u = (b - y) / (2.0f * (1.0f - kb));
+    const float v = (r - y) / (2.0f * (1.0f - kr));
+    const bool ten_bit = maxv > 255.0f;
+    float y_offset = ten_bit ? 64.0f : 16.0f;
+    float y_scale = ten_bit ? 876.0f : 219.0f;
+    float c_offset = ten_bit ? 512.0f : 128.0f;
+    float c_scale = ten_bit ? 896.0f : 224.0f;
+    if (full_range) {
+        y_offset = 0.0f;
+        y_scale = maxv;
+        c_offset = ten_bit ? 512.0f : 128.0f;
+        c_scale = maxv;
+    }
+    yy = y_offset + y_scale * y;
+    uu = c_offset + c_scale * u;
+    vv = c_offset + c_scale * v;
+}
+
+/* Convert Y'CbCr with selectable matrix and range to R'G'B' in [0,1]. */
+__device__ __forceinline__ void yuv_to_rgb_params(
+    float y, float u, float v, float kr, float kb,
+    float& r, float& g, float& b) {
+    r = y + 2.0f * (1.0f - kr) * v;
+    b = y + 2.0f * (1.0f - kb) * u;
+    g = (y - kr * r - kb * b) / (1.0f - kr - kb);
+}
+
+extern "C" __global__ void rgb8_to_nv12(
+    unsigned char* nv12,
+    const unsigned char* r,
+    const unsigned char* g,
+    const unsigned char* b,
+    int width, int height, int pitch) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= (width >> 1) || cy >= (height >> 1)) return;
+
+    const int x = cx << 1;
+    const int y = cy << 1;
+    float y_values[4];
+    float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            const int src = (y + row) * pitch + (x + col);
+            const float rv = r[src] * (1.0f / 255.0f);
+            const float gv = g[src] * (1.0f / 255.0f);
+            const float bv = b[src] * (1.0f / 255.0f);
+            unsigned char yy;
+            float uu, vv;
+            yuv_from_rgb(rv, gv, bv, yy, uu, vv);
+            y_values[row * 2 + col] = yy;
+            rsum += rv;
+            gsum += gv;
+            bsum += bv;
+        }
+    }
+    nv12[(y + 0) * width + x + 0] = (unsigned char)y_values[0];
+    nv12[(y + 0) * width + x + 1] = (unsigned char)y_values[1];
+    nv12[(y + 1) * width + x + 0] = (unsigned char)y_values[2];
+    nv12[(y + 1) * width + x + 1] = (unsigned char)y_values[3];
+
+    const float avg_r = rsum * 0.25f;
+    const float avg_g = gsum * 0.25f;
+    const float avg_b = bsum * 0.25f;
+    unsigned char unused;
+    float uu, vv;
+    yuv_from_rgb(avg_r, avg_g, avg_b, unused, uu, vv);
+    const int uv_offset = width * height + cy * width + x;
+    nv12[uv_offset + 0] = clamp_u8(128.0f + 224.0f * uu);
+    nv12[uv_offset + 1] = clamp_u8(128.0f + 224.0f * vv);
+}
+
+/* NVDEC NV12 (8-bit) -> planar RGB float for RIFE. */
+extern "C" __global__ void nv12_to_rgb_float(
+    float* input,
+    const unsigned char* y_plane,
+    const unsigned char* uv_plane,
+    int width, int height, int padded_width, int padded_height,
+    int y_pitch, int uv_pitch, float kr, float kb, int full_range,
+    int dst_plane_offset) {
+    const int plane = padded_height * padded_width;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= plane) return;
+    const int x = idx % padded_width;
+    const int y = idx / padded_width;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (x < width && y < height) {
+        float Y = y_plane[y * y_pitch + x];
+        const int uv_index = (y >> 1) * uv_pitch + (x & ~1);
+        float U = uv_plane[uv_index];
+        float V = uv_plane[uv_index + 1];
+        if (full_range) {
+            Y *= 1.0f / 255.0f;
+            U = (U - 128.0f) / 255.0f;
+            V = (V - 128.0f) / 255.0f;
+        } else {
+            Y = (Y - 16.0f) / 219.0f;
+            U = (U - 128.0f) / 224.0f;
+            V = (V - 128.0f) / 224.0f;
+        }
+        yuv_to_rgb_params(Y, U, V, kr, kb, r, g, b);
+        r = clamp01(r);
+        g = clamp01(g);
+        b = clamp01(b);
+    }
+    input[(dst_plane_offset + 0) * plane + idx] = r;
+    input[(dst_plane_offset + 1) * plane + idx] = g;
+    input[(dst_plane_offset + 2) * plane + idx] = b;
+}
+
+/* NVDEC P016 (10-bit, MSB-aligned) -> planar RGB float for RIFE. */
+extern "C" __global__ void p016_to_rgb_float(
+    float* input,
+    const unsigned short* y_plane,
+    const unsigned short* uv_plane,
+    int width, int height, int padded_width, int padded_height,
+    int y_pitch, int uv_pitch, float kr, float kb, int full_range,
+    int dst_plane_offset) {
+    const int plane = padded_height * padded_width;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= plane) return;
+    const int x = idx % padded_width;
+    const int y = idx / padded_width;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (x < width && y < height) {
+        float Y = (float)(y_plane[y * y_pitch + x] >> 6);
+        const int uv_index = (y >> 1) * uv_pitch + (x & ~1);
+        float U = (float)(uv_plane[uv_index] >> 6);
+        float V = (float)(uv_plane[uv_index + 1] >> 6);
+        if (full_range) {
+            Y /= 1023.0f;
+            U = (U - 512.0f) / 1023.0f;
+            V = (V - 512.0f) / 1023.0f;
+        } else {
+            Y = (Y - 64.0f) / 876.0f;
+            U = (U - 512.0f) / 896.0f;
+            V = (V - 512.0f) / 896.0f;
+        }
+        yuv_to_rgb_params(Y, U, V, kr, kb, r, g, b);
+        r = clamp01(r);
+        g = clamp01(g);
+        b = clamp01(b);
+    }
+    input[(dst_plane_offset + 0) * plane + idx] = r;
+    input[(dst_plane_offset + 1) * plane + idx] = g;
+    input[(dst_plane_offset + 2) * plane + idx] = b;
+}
+
+/* RIFE RGB float -> NV12 with selectable matrix and range. */
+extern "C" __global__ void rgbf_to_nv12(
+    unsigned char* nv12, const float* image,
+    int width, int height, int padded_width, int padded_height,
+    float kr, float kb, int full_range) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= (width >> 1) || cy >= (height >> 1)) return;
+
+    const int plane = padded_height * padded_width;
+    const int x = cx << 1;
+    const int y = cy << 1;
+    unsigned char y_values[4];
+    float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            const int src = (y + row) * padded_width + x + col;
+            const float rv = clamp01(image[0 * plane + src]);
+            const float gv = clamp01(image[1 * plane + src]);
+            const float bv = clamp01(image[2 * plane + src]);
+            float yy, uu, vv;
+            rgb_to_yuv_params(rv, gv, bv, kr, kb, full_range, 255.0f, yy, uu, vv);
+            y_values[row * 2 + col] = clamp_u8(yy);
+            rsum += rv;
+            gsum += gv;
+            bsum += bv;
+        }
+    }
+    nv12[(y + 0) * width + x + 0] = y_values[0];
+    nv12[(y + 0) * width + x + 1] = y_values[1];
+    nv12[(y + 1) * width + x + 0] = y_values[2];
+    nv12[(y + 1) * width + x + 1] = y_values[3];
+
+    const float avg_r = rsum * 0.25f;
+    const float avg_g = gsum * 0.25f;
+    const float avg_b = bsum * 0.25f;
+    float uu, vv, unused;
+    rgb_to_yuv_params(avg_r, avg_g, avg_b, kr, kb, full_range, 255.0f,
+                      unused, uu, vv);
+    const int uv_offset = width * height + cy * width + x;
+    nv12[uv_offset + 0] = clamp_u8(uu);
+    nv12[uv_offset + 1] = clamp_u8(vv);
+}
+
+/* RIFE RGB float -> P010 (10-bit, MSB-aligned) for HEVC/AV1 Main10. */
+extern "C" __global__ void rgbf_to_p010(
+    unsigned short* p010, const float* image,
+    int width, int height, int padded_width, int padded_height,
+    float kr, float kb, int full_range) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= (width >> 1) || cy >= (height >> 1)) return;
+
+    const int plane = padded_height * padded_width;
+    const int x = cx << 1;
+    const int y = cy << 1;
+    unsigned short y_values[4];
+    float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            const int src = (y + row) * padded_width + x + col;
+            const float rv = clamp01(image[0 * plane + src]);
+            const float gv = clamp01(image[1 * plane + src]);
+            const float bv = clamp01(image[2 * plane + src]);
+            float yy, uu, vv;
+            rgb_to_yuv_params(rv, gv, bv, kr, kb, full_range, 1023.0f, yy, uu, vv);
+            y_values[row * 2 + col] =
+                (unsigned short)((unsigned int)__float2int_rn(clamp_range(yy, 0.0f, 1023.0f)) << 6);
+            rsum += rv;
+            gsum += gv;
+            bsum += bv;
+        }
+    }
+    p010[(y + 0) * width + x + 0] = y_values[0];
+    p010[(y + 0) * width + x + 1] = y_values[1];
+    p010[(y + 1) * width + x + 0] = y_values[2];
+    p010[(y + 1) * width + x + 1] = y_values[3];
+
+    const float avg_r = rsum * 0.25f;
+    const float avg_g = gsum * 0.25f;
+    const float avg_b = bsum * 0.25f;
+    float uu, vv, unused;
+    rgb_to_yuv_params(avg_r, avg_g, avg_b, kr, kb, full_range, 1023.0f,
+                      unused, uu, vv);
+    const int uv_offset = width * height + cy * width + x;
+    p010[uv_offset + 0] =
+        (unsigned short)((unsigned int)__float2int_rn(clamp_range(uu, 0.0f, 1023.0f)) << 6);
+    p010[uv_offset + 1] =
+        (unsigned short)((unsigned int)__float2int_rn(clamp_range(vv, 0.0f, 1023.0f)) << 6);
+
+}
+
+/* NVDEC NV12 (8-bit) -> contiguous P010 (10-bit, MSB-aligned) for 10-bit NVENC.
+ * Matches nv12_to_rgb_float + rgbf_to_p010 scaling exactly so original and
+ * interpolated frames have zero luma/chroma offset in both TV and PC range. */
+extern "C" __global__ void nv12_to_p010(
+    unsigned short* p010,
+    const unsigned char* y_plane,
+    const unsigned char* uv_plane,
+    int width, int height, int y_pitch, int uv_pitch, int full_range) {
+    const int cx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= (width >> 1) || cy >= (height >> 1)) return;
+
+    const int x = cx << 1;
+    const int y = cy << 1;
+    if (!full_range) {
+        // TV range: 10-bit [64..940]/[64..960] == 4 * 8-bit [16..235]/[16..240];
+        // P010 MSB-aligned is (val8 << 2) << 6 == val8 << 8.
+        p010[(y + 0) * width + x + 0] = (unsigned short)y_plane[(y + 0) * y_pitch + x + 0] << 8;
+        p010[(y + 0) * width + x + 1] = (unsigned short)y_plane[(y + 0) * y_pitch + x + 1] << 8;
+        p010[(y + 1) * width + x + 0] = (unsigned short)y_plane[(y + 1) * y_pitch + x + 0] << 8;
+        p010[(y + 1) * width + x + 1] = (unsigned short)y_plane[(y + 1) * y_pitch + x + 1] << 8;
+        const int src_uv = cy * uv_pitch + x;
+        const int dst_uv = width * height + cy * width + x;
+        p010[dst_uv + 0] = (unsigned short)uv_plane[src_uv + 0] << 8;
+        p010[dst_uv + 1] = (unsigned short)uv_plane[src_uv + 1] << 8;
+    } else {
+        const float k = 1023.0f / 255.0f;
+        for (int row = 0; row < 2; ++row) {
+            for (int col = 0; col < 2; ++col) {
+                const float y10 = (float)y_plane[(y + row) * y_pitch + x + col] * k;
+                p010[(y + row) * width + x + col] =
+                    (unsigned short)((unsigned int)__float2int_rn(clamp_range(y10, 0.0f, 1023.0f)) << 6);
+            }
+        }
+        const int src_uv = cy * uv_pitch + x;
+        const int dst_uv = width * height + cy * width + x;
+        const float u10 = 512.0f + ((float)uv_plane[src_uv + 0] - 128.0f) * k;
+        const float v10 = 512.0f + ((float)uv_plane[src_uv + 1] - 128.0f) * k;
+        p010[dst_uv + 0] =
+            (unsigned short)((unsigned int)__float2int_rn(clamp_range(u10, 0.0f, 1023.0f)) << 6);
+        p010[dst_uv + 1] =
+            (unsigned short)((unsigned int)__float2int_rn(clamp_range(v10, 0.0f, 1023.0f)) << 6);
+    }
+}
+
+// 设置 RIFE 的 timestep（输入张量通道 6）。原来是 init_rife_static 写死的 0.5，
+// 按调度表插值时需要逐帧变化，所以单独做成内核（cupy 的 .fill 会触发 JIT 编译，缺头文件）。
+extern "C" __global__ void set_timestep(float* input, int plane, float t) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= plane) return;
+    input[6 * plane + idx] = t;
+}
+
+// 采样计算两帧 Y 平面的平均绝对差，用于自动判定重复帧与转场。
+// step 是采样步长（x/y 同用），调用方按 resolution 选，保证采样点约 10 万个。
+extern "C" __global__ void y_absdiff_u8(
+    const unsigned char* cur, int cur_pitch,
+    const unsigned char* ref, int ref_pitch,
+    int width, int height, int step, unsigned long long* acc) {
+    const int w = width / step, h = height / step;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= w * h) return;
+    const int x = (idx % w) * step;
+    const int y = (idx / w) * step;
+    const int d = (int)cur[(size_t)y * cur_pitch + x] - (int)ref[(size_t)y * ref_pitch + x];
+    atomicAdd(acc, (unsigned long long)(d < 0 ? -d : d));
+}
+
+extern "C" __global__ void y_absdiff_u16(
+    const unsigned short* cur, int cur_pitch,
+    const unsigned short* ref, int ref_pitch,
+    int width, int height, int step, unsigned long long* acc) {
+    const int w = width / step, h = height / step;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= w * h) return;
+    const int x = (idx % w) * step;
+    const int y = (idx / w) * step;
+    // P010 是 MSB 对齐，右移 6 位还原成 10-bit 值
+    const int d = (int)(cur[(size_t)y * cur_pitch + x] >> 6)
+                - (int)(ref[(size_t)y * ref_pitch + x] >> 6);
+    atomicAdd(acc, (unsigned long long)(d < 0 ? -d : d));
+}
+
+// 采样计算两帧 UV 平面的平均绝对差（|ΔU| + |ΔV| 累加到一个累加器）。
+// width/height 传的是**色度**尺寸（亮度的一半）。NV12 的 UV 是交错的：
+// 每个 (U,V) 占 2 字节，所以 x 方向要乘 2。
+extern "C" __global__ void uv_absdiff_u8(
+    const unsigned char* cur, int cur_pitch,
+    const unsigned char* ref, int ref_pitch,
+    int width, int height, int step, unsigned long long* acc) {
+    const int w = width / step, h = height / step;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= w * h) return;
+    const int x = (idx % w) * step;
+    const int y = (idx / w) * step;
+    const size_t off = (size_t)y * cur_pitch + 2 * x;
+    const size_t offr = (size_t)y * ref_pitch + 2 * x;
+    const int du = (int)cur[off] - (int)ref[offr];
+    const int dv = (int)cur[off + 1] - (int)ref[offr + 1];
+    atomicAdd(acc, (unsigned long long)((du < 0 ? -du : du) + (dv < 0 ? -dv : dv)));
+}
+
+// P010：UV 每个通道占一个 unsigned short（MSB 对齐），右移 6 位还原 10-bit
+extern "C" __global__ void uv_absdiff_u16(
+    const unsigned short* cur, int cur_pitch,
+    const unsigned short* ref, int ref_pitch,
+    int width, int height, int step, unsigned long long* acc) {
+    const int w = width / step, h = height / step;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= w * h) return;
+    const int x = (idx % w) * step;
+    const int y = (idx / w) * step;
+    const size_t off = (size_t)y * cur_pitch + 2 * x;
+    const size_t offr = (size_t)y * ref_pitch + 2 * x;
+    const int du = (int)(cur[off] >> 6) - (int)(ref[offr] >> 6);
+    const int dv = (int)(cur[off + 1] >> 6) - (int)(ref[offr + 1] >> 6);
+    atomicAdd(acc, (unsigned long long)((du < 0 ? -du : du) + (dv < 0 ? -dv : dv)));
+}
+
+// 全分辨率 32x32 分块多特征统计核（每 block 8x8=64 线程，每线程处理一个 4x4 子块）。
+// 单遍扫描同时产出：
+//   out[0]: Σ|cur - prev|                         （全图绝对差总和）
+//   out[1]: Σ(cur - prev)                         （全图带符号差总和，two's complement int64）
+//   out[2]: Σ_{8x8} |Σ_{p∈8x8}(cur - prev)|       （8x8 去噪块绝对差总和，压制 DCT AC 噪声）
+//   out[3]: Σ_{4x4} |Σ_{p∈4x4}(cur - prev)|       （4x4 去噪块绝对差总和）
+//   out[4]: max_{32x32}(tile_box4_prev * 1000)    （局部最强 32x32 块去噪差 ×1000）
+//   out[5]: max_{32x32}(tile_box4_anchor * 1000)  （相对锚点帧的最强 32x32 块差 ×1000）
+//   out[6]: Σ_{4x4} |Σ_{p∈4x4}(cur - anchor)|     （相对锚点帧的 4x4 去噪差总和）
+//   out[7]: total_valid_pixels                    （有效像素总数）
+// anchor 可传 nullptr（渲染期只需 cur vs prev 时跳过锚点读取）。
+template <typename T, int SHIFT>
+__device__ __forceinline__ void y_tile_stats_impl(
+    const T* cur, int cur_pitch,
+    const T* prev, int prev_pitch,
+    const T* anchor, int anchor_pitch,
+    int width, int height,
+    unsigned long long* out) {
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 8 + tx;
+    const int cx = blockIdx.x * 32 + tx * 4;
+    const int cy = blockIdx.y * 32 + ty * 4;
+
+    int raw_abs = 0;
+    int signed_p = 0;
+    int signed_a = 0;
+    int cnt = 0;
+    const bool has_anchor = (anchor != nullptr);
+
+    #pragma unroll
+    for (int dy = 0; dy < 4; ++dy) {
+        const int y = cy + dy;
+        if (y >= height) continue;
+        const size_t row_c = (size_t)y * cur_pitch;
+        const size_t row_p = (size_t)y * prev_pitch;
+        const size_t row_a = has_anchor ? (size_t)y * anchor_pitch : 0;
+        #pragma unroll
+        for (int dx = 0; dx < 4; ++dx) {
+            const int x = cx + dx;
+            if (x >= width) continue;
+            const int c = (int)(cur[row_c + x] >> SHIFT);
+            const int p = (int)(prev[row_p + x] >> SHIFT);
+            const int dp = c - p;
+            raw_abs += dp < 0 ? -dp : dp;
+            signed_p += dp;
+            if (has_anchor) {
+                const int a = (int)(anchor[row_a + x] >> SHIFT);
+                signed_a += (c - a);
+            }
+            cnt += 1;
+        }
+    }
+
+    __shared__ int s_raw[64];
+    __shared__ int s_sig[64];
+    __shared__ int s_b4p[64];
+    __shared__ int s_b4a[64];
+    __shared__ int s_b8p[64];
+    __shared__ int s_cnt[64];
+
+    s_raw[tid] = raw_abs;
+    s_sig[tid] = signed_p;
+    s_b4p[tid] = signed_p < 0 ? -signed_p : signed_p;
+    s_b4a[tid] = signed_a < 0 ? -signed_a : signed_a;
+    s_cnt[tid] = cnt;
+    __syncthreads();
+
+    if ((tx & 1) == 0 && (ty & 1) == 0) {
+        const int sum8 = s_sig[tid] + s_sig[tid + 1]
+                       + s_sig[tid + 8] + s_sig[tid + 9];
+        s_b8p[tid] = sum8 < 0 ? -sum8 : sum8;
+    } else {
+        s_b8p[tid] = 0;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_raw[tid] += s_raw[tid + stride];
+            s_sig[tid] += s_sig[tid + stride];
+            s_b4p[tid] += s_b4p[tid + stride];
+            s_b4a[tid] += s_b4a[tid + stride];
+            s_b8p[tid] += s_b8p[tid + stride];
+            s_cnt[tid] += s_cnt[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0 && s_cnt[0] > 0) {
+        const int tile_cnt = s_cnt[0];
+        atomicAdd(&out[0], (unsigned long long)s_raw[0]);
+        atomicAdd(&out[1], (unsigned long long)(long long)s_sig[0]);
+        atomicAdd(&out[2], (unsigned long long)s_b8p[0]);
+        atomicAdd(&out[3], (unsigned long long)s_b4p[0]);
+        atomicAdd(&out[6], (unsigned long long)s_b4a[0]);
+        atomicAdd(&out[7], (unsigned long long)tile_cnt);
+
+        if (tile_cnt >= 256 || width < 32 || height < 32) {
+            const unsigned long long mp = (unsigned long long)__float2ull_rn(
+                ((float)s_b4p[0] / (float)tile_cnt) * 1000.0f);
+            atomicMax(&out[4], mp);
+            if (has_anchor) {
+                const unsigned long long ma = (unsigned long long)__float2ull_rn(
+                    ((float)s_b4a[0] / (float)tile_cnt) * 1000.0f);
+                atomicMax(&out[5], ma);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void y_tile_stats_u8(
+    const unsigned char* cur, int cur_pitch,
+    const unsigned char* prev, int prev_pitch,
+    const unsigned char* anchor, int anchor_pitch,
+    int width, int height,
+    unsigned long long* out) {
+    y_tile_stats_impl<unsigned char, 0>(
+        cur, cur_pitch, prev, prev_pitch, anchor, anchor_pitch,
+        width, height, out);
+}
+
+extern "C" __global__ void y_tile_stats_u16(
+    const unsigned short* cur, int cur_pitch,
+    const unsigned short* prev, int prev_pitch,
+    const unsigned short* anchor, int anchor_pitch,
+    int width, int height,
+    unsigned long long* out) {
+    y_tile_stats_impl<unsigned short, 6>(
+        cur, cur_pitch, prev, prev_pitch, anchor, anchor_pitch,
+        width, height, out);
+}
+
+// ============================================================================
+// B2_gpu 通道：零拷贝 3 级金字塔稀疏 PyrLK + GPU 256 假设 RANSAC 4-DOF 相似变换
+// 与 B0 共用同一趟 NVDEC 显存帧，支持 8-bit NV12 与 10-bit P010，无逐帧主机拷贝。
+// ============================================================================
+
+__device__ __forceinline__ float b2_sample_bilinear(
+    const float* __restrict__ img, int w, int h, float x, float y) {
+    x = fminf(fmaxf(x, 0.0f), (float)(w - 1) - 1e-4f);
+    y = fminf(fmaxf(y, 0.0f), (float)(h - 1) - 1e-4f);
+    const int x0 = (int)floorf(x);
+    const int y0 = (int)floorf(y);
+    const int x1 = min(x0 + 1, w - 1);
+    const int y1 = min(y0 + 1, h - 1);
+    const float fx = x - (float)x0;
+    const float fy = y - (float)y0;
+    const float v00 = img[y0 * w + x0];
+    const float v10 = img[y0 * w + x1];
+    const float v01 = img[y1 * w + x0];
+    const float v11 = img[y1 * w + x1];
+    return (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy)
+         + (v01 * (1.0f - fx) + v11 * fx) * fy;
+}
+
+template <typename T, int SHIFT>
+__device__ __forceinline__ void y_to_l0_f32_impl(
+    const T* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    float* __restrict__ dst_l0, int dst_w, int dst_h, float inv_scale) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= dst_h) return;
+
+    if (src_w == dst_w && src_h == dst_h) {
+        dst_l0[y * dst_w + x] = (float)(y_ptr[(size_t)y * (size_t)y_pitch + x] >> SHIFT) * inv_scale;
+        return;
+    }
+
+    const float sx0 = ((float)x * (float)src_w) / (float)dst_w;
+    const float sx1 = ((float)(x + 1) * (float)src_w) / (float)dst_w;
+    const float sy0 = ((float)y * (float)src_h) / (float)dst_h;
+    const float sy1 = ((float)(y + 1) * (float)src_h) / (float)dst_h;
+    const int ix0 = max(0, (int)floorf(sx0));
+    const int ix1 = min(src_w, max(ix0 + 1, (int)ceilf(sx1)));
+    const int iy0 = max(0, (int)floorf(sy0));
+    const int iy1 = min(src_h, max(iy0 + 1, (int)ceilf(sy1)));
+
+    const int step_x = max(1, (ix1 - ix0) / 4);
+    const int step_y = max(1, (iy1 - iy0) / 4);
+    float sum = 0.0f;
+    int cnt = 0;
+    for (int yy = iy0; yy < iy1; yy += step_y) {
+        const T* row = y_ptr + (size_t)yy * (size_t)y_pitch;
+        for (int xx = ix0; xx < ix1; xx += step_x) {
+            sum += (float)(row[xx] >> SHIFT);
+            cnt++;
+        }
+    }
+    dst_l0[y * dst_w + x] = (sum / (float)max(1, cnt)) * inv_scale;
+}
+
+extern "C" __global__ void nv12_y_to_l0_f32(
+    const uint8_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    float* __restrict__ dst_l0, int dst_w, int dst_h) {
+    y_to_l0_f32_impl<uint8_t, 0>(y_ptr, y_pitch, src_w, src_h, dst_l0, dst_w, dst_h, 1.0f);
+}
+
+// 10-bit P010（NVDEC P016 高位对齐）：>>6 转 10-bit (0..1023)，再 ×0.25 映射到 0..255.75
+// 保留 2-bit 亚灰阶精度，同时与 8-bit NV12 共用后续全部金字塔/LK/RANSAC 核。
+extern "C" __global__ void p010_y_to_l0_f32(
+    const uint16_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    float* __restrict__ dst_l0, int dst_w, int dst_h) {
+    y_to_l0_f32_impl<uint16_t, 6>(y_ptr, y_pitch, src_w, src_h, dst_l0, dst_w, dst_h, 0.25f);
+}
+
+template <typename T, int SHIFT>
+__device__ __forceinline__ void y_to_u8_impl(
+    const T* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h, float inv_scale) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= dst_h) return;
+
+    const float sx0 = ((float)x * (float)src_w) / (float)dst_w;
+    const float sx1 = ((float)(x + 1) * (float)src_w) / (float)dst_w;
+    const float sy0 = ((float)y * (float)src_h) / (float)dst_h;
+    const float sy1 = ((float)(y + 1) * (float)src_h) / (float)dst_h;
+    const int ix0 = max(0, (int)floorf(sx0));
+    const int ix1 = min(src_w, max(ix0 + 1, (int)ceilf(sx1)));
+    const int iy0 = max(0, (int)floorf(sy0));
+    const int iy1 = min(src_h, max(iy0 + 1, (int)ceilf(sy1)));
+
+    const int step_x = max(1, (ix1 - ix0) / 4);
+    const int step_y = max(1, (iy1 - iy0) / 4);
+    float sum = 0.0f;
+    int cnt = 0;
+    for (int yy = iy0; yy < iy1; yy += step_y) {
+        const T* row = y_ptr + (size_t)yy * (size_t)y_pitch;
+        for (int xx = ix0; xx < ix1; xx += step_x) {
+            sum += (float)(row[xx] >> SHIFT);
+            cnt++;
+        }
+    }
+    const float v = fminf(fmaxf((sum / (float)max(1, cnt)) * inv_scale + 0.5f, 0.0f), 255.0f);
+    dst_u8[y * dst_w + x] = (uint8_t)v;
+}
+
+extern "C" __global__ void nv12_y_to_u8(
+    const uint8_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h) {
+    y_to_u8_impl<uint8_t, 0>(y_ptr, y_pitch, src_w, src_h, dst_u8, dst_w, dst_h, 1.0f);
+}
+
+extern "C" __global__ void p010_y_to_u8(
+    const uint16_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
+    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h) {
+    y_to_u8_impl<uint16_t, 6>(y_ptr, y_pitch, src_w, src_h, dst_u8, dst_w, dst_h, 0.25f);
+}
+
+extern "C" __global__ void pyr_down_2x_f32(
+    const float* __restrict__ src, int sw, int sh,
+    float* __restrict__ dst, int dw, int dh) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dw || y >= dh) return;
+    const int sx = min(x * 2, sw - 1);
+    const int sy = min(y * 2, sh - 1);
+    const int sx1 = min(sx + 1, sw - 1);
+    const int sy1 = min(sy + 1, sh - 1);
+    dst[y * dw + x] = 0.25f * (src[sy * sw + sx] + src[sy * sw + sx1]
+                             + src[sy1 * sw + sx] + src[sy1 * sw + sx1]);
+}
+
+// 3 级稀疏金字塔 IC-LK + 纹理筛选 + 反向光流一致性校验（每点 1 个 256 线程 block）
+// pts_out[pid * 5 + {0:px, 1:py, 2:qx, 3:qy, 4:ok}]
+extern "C" __global__ void pyrlk_track_fb(
+    const float* __restrict__ p0, const float* __restrict__ c0, int w0, int h0,
+    const float* __restrict__ p1, const float* __restrict__ c1, int w1, int h1,
+    const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
+    int cols, int rows, float min_grad, float max_fb,
+    float* __restrict__ pts_out) {
+    const int pid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_pts = cols * rows;
+    if (pid >= n_pts) return;
+
+    const int pr = pid / cols;
+    const int pc = pid % cols;
+    const float base_x = (0.06f + 0.88f * ((float)pc / (float)max(1, cols - 1))) * (float)(w0 - 1);
+    const float base_y = (0.06f + 0.88f * ((float)pr / (float)max(1, rows - 1))) * (float)(h0 - 1);
+
+    const bool active = (tid < 225);
+    const int ox = active ? ((tid % 15) - 7) : 0;
+    const int oy = active ? ((tid / 15) - 7) : 0;
+
+    __shared__ float s_buf[5][256];
+    __shared__ float s_u, s_v, s_ok;
+    __shared__ float s_gxx, s_gxy, s_gyy, s_det;
+
+    if (tid == 0) {
+        s_u = 0.0f;
+        s_v = 0.0f;
+        s_ok = 1.0f;
+    }
+    __syncthreads();
+
+    float gmag_local = 0.0f;
+    if (active) {
+        const float x = base_x + (float)ox;
+        const float y = base_y + (float)oy;
+        const float gx = 0.5f * (b2_sample_bilinear(p0, w0, h0, x + 1.0f, y)
+                               - b2_sample_bilinear(p0, w0, h0, x - 1.0f, y));
+        const float gy = 0.5f * (b2_sample_bilinear(p0, w0, h0, x, y + 1.0f)
+                               - b2_sample_bilinear(p0, w0, h0, x, y - 1.0f));
+        gmag_local = sqrtf(gx * gx + gy * gy);
+    }
+    s_buf[0][tid] = gmag_local;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_buf[0][tid] += s_buf[0][tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if ((s_buf[0][0] / 225.0f) < min_grad) {
+            s_ok = 0.0f;
+            pts_out[pid * 5 + 0] = base_x;
+            pts_out[pid * 5 + 1] = base_y;
+            pts_out[pid * 5 + 2] = base_x;
+            pts_out[pid * 5 + 3] = base_y;
+            pts_out[pid * 5 + 4] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (s_ok < 0.5f) return;
+
+    const float* p_imgs[3] = {p0, p1, p2};
+    const float* c_imgs[3] = {c0, c1, c2};
+    const int ws[3] = {w0, w1, w2};
+    const int hs[3] = {h0, h1, h2};
+    const float scales[3] = {1.0f, 0.5f, 0.25f};
+    const int iters[3] = {5, 5, 6};
+
+    for (int lvl = 2; lvl >= 0; --lvl) {
+        const float* P = p_imgs[lvl];
+        const float* C = c_imgs[lvl];
+        const int W = ws[lvl];
+        const int H = hs[lvl];
+        const float lx = base_x * scales[lvl];
+        const float ly = base_y * scales[lvl];
+
+        if (tid == 0 && lvl < 2) {
+            s_u *= 2.0f;
+            s_v *= 2.0f;
+        }
+        __syncthreads();
+
+        float tval = 0.0f, ix = 0.0f, iy = 0.0f;
+        if (active) {
+            const float x = lx + (float)ox;
+            const float y = ly + (float)oy;
+            tval = b2_sample_bilinear(P, W, H, x, y);
+            ix = 0.5f * (b2_sample_bilinear(P, W, H, x + 1.0f, y)
+                       - b2_sample_bilinear(P, W, H, x - 1.0f, y));
+            iy = 0.5f * (b2_sample_bilinear(P, W, H, x, y + 1.0f)
+                       - b2_sample_bilinear(P, W, H, x, y - 1.0f));
+        }
+        s_buf[0][tid] = ix * ix;
+        s_buf[1][tid] = ix * iy;
+        s_buf[2][tid] = iy * iy;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                s_buf[0][tid] += s_buf[0][tid + s];
+                s_buf[1][tid] += s_buf[1][tid + s];
+                s_buf[2][tid] += s_buf[2][tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            s_gxx = s_buf[0][0] + 1e-2f;
+            s_gxy = s_buf[1][0];
+            s_gyy = s_buf[2][0] + 1e-2f;
+            s_det = s_gxx * s_gyy - s_gxy * s_gxy;
+        }
+        __syncthreads();
+        if (s_det < 1e-2f) continue;
+
+        for (int it = 0; it < iters[lvl]; ++it) {
+            float bx = 0.0f, by = 0.0f;
+            if (active) {
+                const float x = lx + (float)ox + s_u;
+                const float y = ly + (float)oy + s_v;
+                const float err = b2_sample_bilinear(C, W, H, x, y) - tval;
+                bx = ix * err;
+                by = iy * err;
+            }
+            s_buf[3][tid] = bx;
+            s_buf[4][tid] = by;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    s_buf[3][tid] += s_buf[3][tid + s];
+                    s_buf[4][tid] += s_buf[4][tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                const float sum_bx = -s_buf[3][0];
+                const float sum_by = -s_buf[4][0];
+                float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
+                float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
+                du = fminf(fmaxf(du, -8.0f), 8.0f);
+                dv = fminf(fmaxf(dv, -8.0f), 8.0f);
+                s_u += du;
+                s_v += dv;
+            }
+            __syncthreads();
+        }
+    }
+
+    const float qx = base_x + s_u;
+    const float qy = base_y + s_v;
+    if (qx < 8.0f || qx > (float)(w0 - 9) || qy < 8.0f || qy > (float)(h0 - 9)) {
+        if (tid == 0) {
+            pts_out[pid * 5 + 0] = base_x;
+            pts_out[pid * 5 + 1] = base_y;
+            pts_out[pid * 5 + 2] = qx;
+            pts_out[pid * 5 + 3] = qy;
+            pts_out[pid * 5 + 4] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_ub, s_vb;
+    if (tid == 0) {
+        s_ub = -s_u;
+        s_vb = -s_v;
+    }
+    __syncthreads();
+
+    float cval = 0.0f, cix = 0.0f, ciy = 0.0f;
+    if (active) {
+        const float x = qx + (float)ox;
+        const float y = qy + (float)oy;
+        cval = b2_sample_bilinear(c0, w0, h0, x, y);
+        cix = 0.5f * (b2_sample_bilinear(c0, w0, h0, x + 1.0f, y)
+                    - b2_sample_bilinear(c0, w0, h0, x - 1.0f, y));
+        ciy = 0.5f * (b2_sample_bilinear(c0, w0, h0, x, y + 1.0f)
+                    - b2_sample_bilinear(c0, w0, h0, x, y - 1.0f));
+    }
+    s_buf[0][tid] = cix * cix;
+    s_buf[1][tid] = cix * ciy;
+    s_buf[2][tid] = ciy * ciy;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_buf[0][tid] += s_buf[0][tid + s];
+            s_buf[1][tid] += s_buf[1][tid + s];
+            s_buf[2][tid] += s_buf[2][tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_gxx = s_buf[0][0] + 1e-2f;
+        s_gxy = s_buf[1][0];
+        s_gyy = s_buf[2][0] + 1e-2f;
+        s_det = s_gxx * s_gyy - s_gxy * s_gxy;
+    }
+    __syncthreads();
+
+    if (s_det >= 1e-2f) {
+        for (int it = 0; it < 5; ++it) {
+            float bx = 0.0f, by = 0.0f;
+            if (active) {
+                const float x = qx + (float)ox + s_ub;
+                const float y = qy + (float)oy + s_vb;
+                const float err = b2_sample_bilinear(p0, w0, h0, x, y) - cval;
+                bx = cix * err;
+                by = ciy * err;
+            }
+            s_buf[3][tid] = bx;
+            s_buf[4][tid] = by;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    s_buf[3][tid] += s_buf[3][tid + s];
+                    s_buf[4][tid] += s_buf[4][tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                const float sum_bx = -s_buf[3][0];
+                const float sum_by = -s_buf[4][0];
+                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
+                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
+                s_ub += fminf(fmaxf(du, -6.0f), 6.0f);
+                s_vb += fminf(fmaxf(dv, -6.0f), 6.0f);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        const float fb = hypotf(s_u + s_ub, s_v + s_vb);
+        const float ok = (s_det >= 1e-2f && fb < max_fb) ? 1.0f : 0.0f;
+        pts_out[pid * 5 + 0] = base_x;
+        pts_out[pid * 5 + 1] = base_y;
+        pts_out[pid * 5 + 2] = qx;
+        pts_out[pid * 5 + 3] = qy;
+        pts_out[pid * 5 + 4] = ok;
+    }
+}
+
+// 单 block 256 假设 GPU RANSAC 4-DOF 相似变换拟合 + 内点闭式最小二乘精修 + B2 截尾残差 + 原始位移 p98
+// model_out[0..8]: {a, b, tx, ty, cam_mag_1080p, b2_score, n_valid, n_inliers, flow_p98_pct}
+// 注意：有效追踪点 nv < 12 时输出 b2_score = -1.0f, flow_p98_pct = -1.0f（明确标记失效，绝不写 0.0 误判重复帧）
+extern "C" __global__ void ransac_similarity_and_b2(
+    const float* __restrict__ pts_in, int n_pts,
+    int w0, int h0, float scale_to_1080p, float inlier_thr,
+    float* __restrict__ model_out) {
+    const int tid = threadIdx.x;
+    __shared__ float spx[640], spy[640], sqx[640], sqy[640];
+    __shared__ int s_valid;
+    __shared__ int s_inl[256];
+    __shared__ float s_err_sum[256];
+    __shared__ float s_ma[256], s_mb[256], s_mtx[256], s_mty[256];
+
+    if (tid == 0) {
+        int v = 0;
+        for (int i = 0; i < n_pts && v < 640; ++i) {
+            if (pts_in[i * 5 + 4] > 0.5f) {
+                spx[v] = pts_in[i * 5 + 0];
+                spy[v] = pts_in[i * 5 + 1];
+                sqx[v] = pts_in[i * 5 + 2];
+                sqy[v] = pts_in[i * 5 + 3];
+                v++;
+            }
+        }
+        s_valid = v;
+    }
+    __syncthreads();
+
+    const int nv = s_valid;
+    if (nv < 12) {
+        if (tid == 0) {
+            model_out[0] = 1.0f; model_out[1] = 0.0f;
+            model_out[2] = 0.0f; model_out[3] = 0.0f;
+            model_out[4] = 0.0f; model_out[5] = -1.0f;
+            model_out[6] = (float)nv; model_out[7] = 0.0f;
+            model_out[8] = -1.0f;
+        }
+        return;
+    }
+
+    const uint32_t h1 = ((uint32_t)(tid + 1) * 2654435761u) ^ 0x9e3779b9u;
+    const uint32_t h2 = ((uint32_t)(tid + 257) * 2246822519u) ^ 0x85ebca6bu;
+    const int i0 = (int)(h1 % (uint32_t)nv);
+    int i1 = (int)(h2 % (uint32_t)nv);
+    if (i1 == i0) i1 = (i0 + nv / 2) % nv;
+
+    const float dpx = spx[i1] - spx[i0];
+    const float dpy = spy[i1] - spy[i0];
+    const float denom = dpx * dpx + dpy * dpy;
+    int cnt = 0;
+    float esum = 1e9f;
+    float a = 1.0f, b = 0.0f, tx = 0.0f, ty = 0.0f;
+
+    if (denom > 100.0f) {
+        const float dqx = sqx[i1] - sqx[i0];
+        const float dqy = sqy[i1] - sqy[i0];
+        a = (dpx * dqx + dpy * dqy) / denom;
+        b = (dpx * dqy - dpy * dqx) / denom;
+        const float sc = hypotf(a, b);
+        if (sc > 0.85f && sc < 1.18f) {
+            tx = sqx[i0] - (a * spx[i0] - b * spy[i0]);
+            ty = sqy[i0] - (b * spx[i0] + a * spy[i0]);
+            esum = 0.0f;
+            for (int k = 0; k < nv; ++k) {
+                const float ex = (a * spx[k] - b * spy[k] + tx) - sqx[k];
+                const float ey = (b * spx[k] + a * spy[k] + ty) - sqy[k];
+                const float e = hypotf(ex, ey);
+                if (e < inlier_thr) {
+                    cnt++;
+                    esum += e;
+                } else {
+                    esum += inlier_thr;
+                }
+            }
+        }
+    }
+    s_inl[tid] = cnt;
+    s_err_sum[tid] = esum;
+    s_ma[tid] = a; s_mb[tid] = b; s_mtx[tid] = tx; s_mty[tid] = ty;
+    __syncthreads();
+
+    if (tid == 0) {
+        int best = 0;
+        for (int t = 1; t < 256; ++t) {
+            if (s_inl[t] > s_inl[best]
+                || (s_inl[t] == s_inl[best] && s_err_sum[t] < s_err_sum[best])) {
+                best = t;
+            }
+        }
+        float ba = s_ma[best], bb = s_mb[best], btx = s_mtx[best], bty = s_mty[best];
+        int binl = s_inl[best];
+
+        if (binl >= 8) {
+            float mp_x = 0.0f, mp_y = 0.0f, mq_x = 0.0f, mq_y = 0.0f;
+            int ninl = 0;
+            for (int k = 0; k < nv; ++k) {
+                const float ex = (ba * spx[k] - bb * spy[k] + btx) - sqx[k];
+                const float ey = (bb * spx[k] + ba * spy[k] + bty) - sqy[k];
+                if (hypotf(ex, ey) < inlier_thr * 1.25f) {
+                    mp_x += spx[k]; mp_y += spy[k];
+                    mq_x += sqx[k]; mq_y += sqy[k];
+                    ninl++;
+                }
+            }
+            if (ninl >= 8) {
+                mp_x /= ninl; mp_y /= ninl;
+                mq_x /= ninl; mq_y /= ninl;
+                float num_a = 0.0f, num_b = 0.0f, den = 0.0f;
+                for (int k = 0; k < nv; ++k) {
+                    const float ex = (ba * spx[k] - bb * spy[k] + btx) - sqx[k];
+                    const float ey = (bb * spx[k] + ba * spy[k] + bty) - sqy[k];
+                    if (hypotf(ex, ey) < inlier_thr * 1.25f) {
+                        const float rx = spx[k] - mp_x;
+                        const float ry = spy[k] - mp_y;
+                        const float ux = sqx[k] - mq_x;
+                        const float uy = sqy[k] - mq_y;
+                        num_a += rx * ux + ry * uy;
+                        num_b += rx * uy - ry * ux;
+                        den += rx * rx + ry * ry;
+                    }
+                }
+                if (den > 1e-3f) {
+                    ba = num_a / den;
+                    bb = num_b / den;
+                    btx = mq_x - (ba * mp_x - bb * mp_y);
+                    bty = mq_y - (bb * mp_x + ba * mp_y);
+                }
+                binl = ninl;
+            }
+        } else {
+            ba = 1.0f; bb = 0.0f; btx = 0.0f; bty = 0.0f;
+        }
+
+        const float csx[4] = {0.0f, (float)w0, 0.0f, (float)w0};
+        const float csy[4] = {0.0f, 0.0f, (float)h0, (float)h0};
+        float cdisp = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const float dx = (ba * csx[c] - bb * csy[c] + btx) - csx[c];
+            const float dy = (bb * csx[c] + ba * csy[c] + bty) - csy[c];
+            cdisp += hypotf(dx, dy);
+        }
+        const float cam_mag = 0.25f * cdisp * scale_to_1080p;
+
+        float* res = spx;
+        float* disp = spy;
+        const float inv_short = 1.0f / (float)max(1, min(w0, h0));
+        for (int k = 0; k < nv; ++k) {
+            const float px = spx[k], py = spy[k];
+            const float qx = sqx[k], qy = sqy[k];
+            const float ex = (ba * px - bb * py + btx) - qx;
+            const float ey = (bb * px + ba * py + bty) - qy;
+            res[k] = hypotf(ex, ey) * scale_to_1080p;
+            disp[k] = hypotf(qx - px, qy - py) * inv_short;
+        }
+        for (int gap = nv >> 1; gap > 0; gap >>= 1) {
+            for (int i = gap; i < nv; ++i) {
+                const float tmp = res[i];
+                int j = i;
+                while (j >= gap && res[j - gap] > tmp) {
+                    res[j] = res[j - gap];
+                    j -= gap;
+                }
+                res[j] = tmp;
+            }
+        }
+        for (int gap = nv >> 1; gap > 0; gap >>= 1) {
+            for (int i = gap; i < nv; ++i) {
+                const float tmp = disp[i];
+                int j = i;
+                while (j >= gap && disp[j - gap] > tmp) {
+                    disp[j] = disp[j - gap];
+                    j -= gap;
+                }
+                disp[j] = tmp;
+            }
+        }
+        const int i85 = min(nv - 1, (int)(0.85f * (float)(nv - 1)));
+        const int i92 = min(nv - 1, (int)(0.92f * (float)(nv - 1)));
+        const int i98 = min(nv - 1, (int)(0.98f * (float)(nv - 1)));
+        const float p85 = res[i85];
+        const float p92 = res[i92];
+        float tsum = 0.0f;
+        for (int k = 0; k <= i92; ++k) tsum += res[k];
+        const float tmean = tsum / (float)(i92 + 1);
+        const float b2_score = 0.45f * p85 + 0.35f * p92 + 0.20f * tmean;
+        const float flow_p98 = disp[i98];
+
+        model_out[0] = ba;
+        model_out[1] = bb;
+        model_out[2] = btx;
+        model_out[3] = bty;
+        model_out[4] = cam_mag;
+        model_out[5] = b2_score;
+        model_out[6] = (float)nv;
+        model_out[7] = (float)binl;
+        model_out[8] = flow_p98;
+    }
+}
+
+// ============================================================================
+// GIMM-VFI-R-P 零 PyTorch 模块化 TensorRT 配套 CUDA 核
+// 1. softsplat_linear_accum_f32 / softsplat_zeroeps_norm_f32（linear-zeroeps 前向 splat）
+// 2. bilinear_resize_rgb_f32（全分辨率 NCHW RGB -> 锚定内部工作分辨率，align_corners=False）
+// ============================================================================
+
+extern "C" __global__ void softsplat_linear_accum_f32(
+    const float* __restrict__ tenIn,
+    const float* __restrict__ tenFlow,
+    const float* __restrict__ tenMetric,
+    float* __restrict__ outAccum,
+    const int C,
+    const int H,
+    const int W,
+    const float t_scale
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int HW = H * W;
+    if (idx >= HW) return;
+
+    const int y = idx / W;
+    const int x = idx % W;
+
+    const float fx = (float)x + tenFlow[idx] * t_scale;
+    const float fy = (float)y + tenFlow[HW + idx] * t_scale;
+    if (!isfinite(fx) || !isfinite(fy)) return;
+
+    const float m = tenMetric[idx];
+    if (!isfinite(m)) return;
+
+    const int x0 = (int)floorf(fx);
+    const int y0 = (int)floorf(fy);
+    const int x1 = x0 + 1;
+    const int y1 = y0 + 1;
+
+    const float dx = fx - (float)x0;
+    const float dy = fy - (float)y0;
+    const float w00 = (1.0f - dx) * (1.0f - dy);
+    const float w10 = dx * (1.0f - dy);
+    const float w01 = (1.0f - dx) * dy;
+    const float w11 = dx * dy;
+
+    const bool v00 = (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H);
+    const bool v10 = (x1 >= 0 && x1 < W && y0 >= 0 && y0 < H);
+    const bool v01 = (x0 >= 0 && x0 < W && y1 >= 0 && y1 < H);
+    const bool v11 = (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H);
+
+    const int o00 = y0 * W + x0;
+    const int o10 = y0 * W + x1;
+    const int o01 = y1 * W + x0;
+    const int o11 = y1 * W + x1;
+
+    float* norm_plane = outAccum + C * HW;
+    if (v00) atomicAdd(&norm_plane[o00], m * w00);
+    if (v10) atomicAdd(&norm_plane[o10], m * w10);
+    if (v01) atomicAdd(&norm_plane[o01], m * w01);
+    if (v11) atomicAdd(&norm_plane[o11], m * w11);
+
+    for (int c = 0; c < C; ++c) {
+        const float v = tenIn[c * HW + idx] * m;
+        float* dst = outAccum + c * HW;
+        if (v00) atomicAdd(&dst[o00], v * w00);
+        if (v10) atomicAdd(&dst[o10], v * w10);
+        if (v01) atomicAdd(&dst[o01], v * w01);
+        if (v11) atomicAdd(&dst[o11], v * w11);
+    }
+}
+
+extern "C" __global__ void softsplat_zeroeps_norm_f32(
+    const float* __restrict__ accum,
+    float* __restrict__ out,
+    const int C,
+    const int HW
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= HW) return;
+    float denom = accum[C * HW + idx];
+    if (denom == 0.0f) denom = 1.0f;
+    const float inv = 1.0f / denom;
+    for (int c = 0; c < C; ++c) {
+        out[c * HW + idx] = accum[c * HW + idx] * inv;
+    }
+}
+
+extern "C" __global__ void bilinear_resize_rgb_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int H_in,
+    const int W_in,
+    const int H_out,
+    const int W_out
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int HW_out = H_out * W_out;
+    if (idx >= HW_out) return;
+    const int oy = idx / W_out;
+    const int ox = idx % W_out;
+
+    float sy = ((float)oy + 0.5f) * ((float)H_in / (float)H_out) - 0.5f;
+    float sx = ((float)ox + 0.5f) * ((float)W_in / (float)W_out) - 0.5f;
+    sy = fminf(fmaxf(sy, 0.0f), (float)(H_in - 1));
+    sx = fminf(fmaxf(sx, 0.0f), (float)(W_in - 1));
+
+    const int y0 = (int)floorf(sy);
+    const int x0 = (int)floorf(sx);
+    const int y1 = min(y0 + 1, H_in - 1);
+    const int x1 = min(x0 + 1, W_in - 1);
+    const float wy = sy - (float)y0;
+    const float wx = sx - (float)x0;
+
+    const int HW_in = H_in * W_in;
+    for (int c = 0; c < 3; ++c) {
+        const float* p = src + c * HW_in;
+        const float v00 = p[y0 * W_in + x0];
+        const float v10 = p[y0 * W_in + x1];
+        const float v01 = p[y1 * W_in + x0];
+        const float v11 = p[y1 * W_in + x1];
+        const float top = v00 + (v10 - v00) * wx;
+        const float bot = v01 + (v11 - v01) * wx;
+        dst[c * HW_out + idx] = top + (bot - top) * wy;
+    }
+}
+
+// ============================================================================
+// Benchmark 2 伪 60fps 鉴伪与烂帧定位纯 GPU 零拷贝核函数（S1..S4）
+// 复用上面已验证的 nv12_y_to_l0_f32 / p010_y_to_l0_f32（元素步长，修正 10-bit 错位）
+// 与 pyr_down_2x_f32，共享同一趟 NVDEC 解码与 5 级金字塔。
+// ============================================================================
+
+extern "C" __global__ void fused_lap_tophat_f32(
+    const float* __restrict__ y_in,
+    float* __restrict__ lap_out,
+    float* __restrict__ th_out,
+    int W, int H) {
+    __shared__ float s_y[24][24];
+    __shared__ float s_er[20][20];
+    __shared__ float s_di[20][20];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int bx = blockIdx.x * 16;
+    const int by = blockIdx.y * 16;
+
+    for (int i = tid; i < 576; i += 256) {
+        const int ly = i / 24;
+        const int lx = i % 24;
+        const int gx = min(max(bx + lx - 4, 0), W - 1);
+        const int gy = min(max(by + ly - 4, 0), H - 1);
+        s_y[ly][lx] = y_in[gy * W + gx];
+    }
+    __syncthreads();
+
+    for (int i = tid; i < 400; i += 256) {
+        const int ey = i / 20;
+        const int ex = i % 20;
+        const int cy = ey + 2;
+        const int cx = ex + 2;
+        float mn = 1e9f;
+        float mx = -1e9f;
+
+        #pragma unroll
+        for (int dy = -2; dy <= 2; ++dy) {
+            const int dx_lim = (dy == -2 || dy == 2) ? 1 : 2;
+            for (int dx = -dx_lim; dx <= dx_lim; ++dx) {
+                const float v = s_y[cy + dy][cx + dx];
+                mn = fminf(mn, v);
+                mx = fmaxf(mx, v);
+            }
+        }
+        s_er[ey][ex] = mn;
+        s_di[ey][ex] = mx;
+    }
+    __syncthreads();
+
+    const int gx = bx + tx;
+    const int gy = by + ty;
+    if (gx >= W || gy >= H) return;
+
+    const int sy = ty + 4;
+    const int sx = tx + 4;
+    const float vc = s_y[sy][sx];
+
+    const float lap = fabsf(2.0f * (s_y[sy - 1][sx] + s_y[sy + 1][sx]
+                                  + s_y[sy][sx - 1] + s_y[sy][sx + 1] - 4.0f * vc));
+
+    const int my = ty + 2;
+    const int mx = tx + 2;
+    float open_v = -1e9f;
+    float close_v = 1e9f;
+    #pragma unroll
+    for (int dy = -2; dy <= 2; ++dy) {
+        const int dx_lim = (dy == -2 || dy == 2) ? 1 : 2;
+        for (int dx = -dx_lim; dx <= dx_lim; ++dx) {
+            open_v = fmaxf(open_v, s_er[my + dy][mx + dx]);
+            close_v = fminf(close_v, s_di[my + dy][mx + dx]);
+        }
+    }
+    const float wth = fmaxf(0.0f, vc - open_v);
+    const float bth = fmaxf(0.0f, close_v - vc);
+    const int out_idx = gy * W + gx;
+    lap_out[out_idx] = lap;
+    th_out[out_idx] = fmaxf(wth, bth);
+}
+
+extern "C" __global__ void reduce_s1_s2_s3_f32(
+    const float* __restrict__ yp, const float* __restrict__ yc, const float* __restrict__ yn,
+    const float* __restrict__ lp, const float* __restrict__ lc, const float* __restrict__ ln,
+    const float* __restrict__ tp, const float* __restrict__ tc, const float* __restrict__ tn,
+    int N_pix,
+    float* __restrict__ out_accum) {
+    float a[13];
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) a[k] = 0.0f;
+
+    const int stride = gridDim.x * blockDim.x;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < N_pix; idx += stride) {
+        const float vp = yp[idx];
+        const float vn = yn[idx];
+        const float two_diff = fabsf(vn - vp);
+        if (two_diff >= 8.0f) {
+            a[0] += 1.0f;
+            a[1] += lp[idx];
+            a[2] += lc[idx];
+            a[3] += ln[idx];
+
+            const float vtp = tp[idx];
+            const float vtc = tc[idx];
+            const float vtn = tn[idx];
+            a[8] += vtp;
+            a[9] += vtc;
+            a[10] += vtn;
+
+            if (vtp >= 10.0f || vtc >= 10.0f || vtn >= 10.0f) {
+                a[4] += 1.0f;
+                a[5] += vtp;
+                a[6] += vtc;
+                a[7] += vtn;
+            }
+
+            if (two_diff >= 18.0f) {
+                const float vc = yc[idx];
+                const float mid_err = fabsf(vc - 0.5f * (vp + vn));
+                float bsim = 1.0f - 2.0f * mid_err / fmaxf(two_diff, 1.0f);
+                bsim = fminf(fmaxf(bsim, 0.0f), 1.0f);
+                a[11] += 1.0f;
+                a[12] += bsim;
+            }
+        }
+    }
+
+    __shared__ float smem[13][8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        float v = a[k];
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        if (lane == 0) smem[k][warp] = v;
+    }
+    __syncthreads();
+
+    if (tid < 13) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += smem[tid][w];
+        if (total != 0.0f) {
+            atomicAdd(&out_accum[tid], total);
+        }
+    }
+}
+
+// 64x36 高密 GPU PyrLK（保留高 FB 误差不截断，供 S4 鉴伪二阶加速度 + FB 异常检出）
+// pts_out[pid * 6 + {0:px, 1:py, 2:qx, 3:qy, 4:ok, 5:fb_err}]
+extern "C" __global__ void pyrlk_track_fb_ext(
+    const float* __restrict__ p0, const float* __restrict__ c0, int w0, int h0,
+    const float* __restrict__ p1, const float* __restrict__ c1, int w1, int h1,
+    const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
+    int cols, int rows, float min_grad, float max_fb,
+    float* __restrict__ pts_out) {
+    const int pid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_pts = cols * rows;
+    if (pid >= n_pts) return;
+
+    const int pr = pid / cols;
+    const int pc = pid % cols;
+    const float base_x = (0.06f + 0.88f * ((float)pc / (float)max(1, cols - 1))) * (float)(w0 - 1);
+    const float base_y = (0.06f + 0.88f * ((float)pr / (float)max(1, rows - 1))) * (float)(h0 - 1);
+
+    const bool active = (tid < 225);
+    const int ox = active ? ((tid % 15) - 7) : 0;
+    const int oy = active ? ((tid / 15) - 7) : 0;
+
+    __shared__ float s_buf[5][256];
+    __shared__ float s_u, s_v, s_ok;
+    __shared__ float s_gxx, s_gxy, s_gyy, s_det;
+
+    if (tid == 0) {
+        s_u = 0.0f; s_v = 0.0f; s_ok = 1.0f;
+    }
+    __syncthreads();
+
+    float gmag_local = 0.0f;
+    if (active) {
+        const float x = base_x + (float)ox;
+        const float y = base_y + (float)oy;
+        const float gx = 0.5f * (b2_sample_bilinear(p0, w0, h0, x + 1.0f, y)
+                               - b2_sample_bilinear(p0, w0, h0, x - 1.0f, y));
+        const float gy = 0.5f * (b2_sample_bilinear(p0, w0, h0, x, y + 1.0f)
+                               - b2_sample_bilinear(p0, w0, h0, x, y - 1.0f));
+        gmag_local = sqrtf(gx * gx + gy * gy);
+    }
+    s_buf[0][tid] = gmag_local;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_buf[0][tid] += s_buf[0][tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if ((s_buf[0][0] / 225.0f) < min_grad) {
+            s_ok = 0.0f;
+            pts_out[pid * 6 + 0] = base_x;
+            pts_out[pid * 6 + 1] = base_y;
+            pts_out[pid * 6 + 2] = base_x;
+            pts_out[pid * 6 + 3] = base_y;
+            pts_out[pid * 6 + 4] = 0.0f;
+            pts_out[pid * 6 + 5] = 0.0f;
+        }
+    }
+    __syncthreads();
+    if (s_ok < 0.5f) return;
+
+    const float* p_imgs[3] = {p0, p1, p2};
+    const float* c_imgs[3] = {c0, c1, c2};
+    const int ws[3] = {w0, w1, w2};
+    const int hs[3] = {h0, h1, h2};
+    const float scales[3] = {1.0f, 0.5f, 0.25f};
+    const int iters[3] = {5, 5, 6};
+
+    for (int lvl = 2; lvl >= 0; --lvl) {
+        const float* P = p_imgs[lvl];
+        const float* C = c_imgs[lvl];
+        const int W = ws[lvl];
+        const int H = hs[lvl];
+        const float lx = base_x * scales[lvl];
+        const float ly = base_y * scales[lvl];
+
+        if (tid == 0 && lvl < 2) { s_u *= 2.0f; s_v *= 2.0f; }
+        __syncthreads();
+
+        float tval = 0.0f, ix = 0.0f, iy = 0.0f;
+        if (active) {
+            const float x = lx + (float)ox;
+            const float y = ly + (float)oy;
+            tval = b2_sample_bilinear(P, W, H, x, y);
+            ix = 0.5f * (b2_sample_bilinear(P, W, H, x + 1.0f, y)
+                       - b2_sample_bilinear(P, W, H, x - 1.0f, y));
+            iy = 0.5f * (b2_sample_bilinear(P, W, H, x, y + 1.0f)
+                       - b2_sample_bilinear(P, W, H, x, y - 1.0f));
+        }
+        s_buf[0][tid] = ix * ix;
+        s_buf[1][tid] = ix * iy;
+        s_buf[2][tid] = iy * iy;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                s_buf[0][tid] += s_buf[0][tid + s];
+                s_buf[1][tid] += s_buf[1][tid + s];
+                s_buf[2][tid] += s_buf[2][tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            s_gxx = s_buf[0][0] + 1e-2f;
+            s_gxy = s_buf[1][0];
+            s_gyy = s_buf[2][0] + 1e-2f;
+            s_det = s_gxx * s_gyy - s_gxy * s_gxy;
+        }
+        __syncthreads();
+        if (s_det < 1e-2f) continue;
+
+        for (int it = 0; it < iters[lvl]; ++it) {
+            float bx = 0.0f, by = 0.0f;
+            if (active) {
+                const float x = lx + (float)ox + s_u;
+                const float y = ly + (float)oy + s_v;
+                const float err = b2_sample_bilinear(C, W, H, x, y) - tval;
+                bx = ix * err;
+                by = iy * err;
+            }
+            s_buf[3][tid] = bx;
+            s_buf[4][tid] = by;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    s_buf[3][tid] += s_buf[3][tid + s];
+                    s_buf[4][tid] += s_buf[4][tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                const float sum_bx = -s_buf[3][0];
+                const float sum_by = -s_buf[4][0];
+                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
+                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
+                s_u += fminf(fmaxf(du, -8.0f), 8.0f);
+                s_v += fminf(fmaxf(dv, -8.0f), 8.0f);
+            }
+            __syncthreads();
+        }
+    }
+
+    const float qx = base_x + s_u;
+    const float qy = base_y + s_v;
+    if (qx < 8.0f || qx > (float)(w0 - 9) || qy < 8.0f || qy > (float)(h0 - 9)) {
+        if (tid == 0) {
+            pts_out[pid * 6 + 0] = base_x;
+            pts_out[pid * 6 + 1] = base_y;
+            pts_out[pid * 6 + 2] = qx;
+            pts_out[pid * 6 + 3] = qy;
+            pts_out[pid * 6 + 4] = 0.0f;
+            pts_out[pid * 6 + 5] = 10.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_ub, s_vb;
+    if (tid == 0) { s_ub = -s_u; s_vb = -s_v; }
+    __syncthreads();
+
+    float cval = 0.0f, cix = 0.0f, ciy = 0.0f;
+    if (active) {
+        const float x = qx + (float)ox;
+        const float y = qy + (float)oy;
+        cval = b2_sample_bilinear(c0, w0, h0, x, y);
+        cix = 0.5f * (b2_sample_bilinear(c0, w0, h0, x + 1.0f, y)
+                    - b2_sample_bilinear(c0, w0, h0, x - 1.0f, y));
+        ciy = 0.5f * (b2_sample_bilinear(c0, w0, h0, x, y + 1.0f)
+                    - b2_sample_bilinear(c0, w0, h0, x, y - 1.0f));
+    }
+    s_buf[0][tid] = cix * cix;
+    s_buf[1][tid] = cix * ciy;
+    s_buf[2][tid] = ciy * ciy;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_buf[0][tid] += s_buf[0][tid + s];
+            s_buf[1][tid] += s_buf[1][tid + s];
+            s_buf[2][tid] += s_buf[2][tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_gxx = s_buf[0][0] + 1e-2f;
+        s_gxy = s_buf[1][0];
+        s_gyy = s_buf[2][0] + 1e-2f;
+        s_det = s_gxx * s_gyy - s_gxy * s_gxy;
+    }
+    __syncthreads();
+
+    if (s_det >= 1e-2f) {
+        for (int it = 0; it < 5; ++it) {
+            float bx = 0.0f, by = 0.0f;
+            if (active) {
+                const float x = qx + (float)ox + s_ub;
+                const float y = qy + (float)oy + s_vb;
+                const float err = b2_sample_bilinear(p0, w0, h0, x, y) - cval;
+                bx = cix * err;
+                by = ciy * err;
+            }
+            s_buf[3][tid] = bx;
+            s_buf[4][tid] = by;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    s_buf[3][tid] += s_buf[3][tid + s];
+                    s_buf[4][tid] += s_buf[4][tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                const float sum_bx = -s_buf[3][0];
+                const float sum_by = -s_buf[4][0];
+                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
+                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
+                s_ub += fminf(fmaxf(du, -6.0f), 6.0f);
+                s_vb += fminf(fmaxf(dv, -6.0f), 6.0f);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        const float fb = hypotf(s_u + s_ub, s_v + s_vb);
+        const float ok = (s_det >= 1e-2f && isfinite(fb)) ? 1.0f : 0.0f;
+        pts_out[pid * 6 + 0] = base_x;
+        pts_out[pid * 6 + 1] = base_y;
+        pts_out[pid * 6 + 2] = qx;
+        pts_out[pid * 6 + 3] = qy;
+        pts_out[pid * 6 + 4] = ok;
+        pts_out[pid * 6 + 5] = fminf(fb, max_fb);
+    }
+}
+
+extern "C" __global__ void compute_s4_sparse_accel_p90(
+    const float* __restrict__ pts_prev,
+    const float* __restrict__ pts_next,
+    int cols, int rows, int w0, int h0,
+    float min_spd,
+    float* __restrict__ out_s4_slot) {
+    const int tid = threadIdx.x;
+    const int n_pts = cols * rows;
+
+    __shared__ int h_acc[256];
+    __shared__ int h_fb[256];
+    __shared__ int s_cnt;
+
+    h_acc[tid] = 0;
+    h_fb[tid] = 0;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    const float x_min = 0.06f * (float)(w0 - 1);
+    const float y_min = 0.06f * (float)(h0 - 1);
+    const float x_step = (0.88f * (float)(w0 - 1)) / (float)max(1, cols - 1);
+    const float y_step = (0.88f * (float)(h0 - 1)) / (float)max(1, rows - 1);
+
+    for (int pid = tid; pid < n_pts; pid += blockDim.x) {
+        if (pts_prev[pid * 6 + 4] < 0.5f) continue;
+
+        const float px = pts_prev[pid * 6 + 0];
+        const float py = pts_prev[pid * 6 + 1];
+        const float qx = pts_prev[pid * 6 + 2];
+        const float qy = pts_prev[pid * 6 + 3];
+        const float up = qx - px;
+        const float vp = qy - py;
+        const float fbp = pts_prev[pid * 6 + 5];
+
+        const float fc = (qx - x_min) / x_step;
+        const float fr = (qy - y_min) / y_step;
+        const int c0 = (int)floorf(fc);
+        const int r0 = (int)floorf(fr);
+        if (c0 < 0 || c0 >= cols - 1 || r0 < 0 || r0 >= rows - 1) continue;
+
+        const float wc = fc - (float)c0;
+        const float wr = fr - (float)r0;
+
+        const int ids[4] = {
+            r0 * cols + c0,
+            r0 * cols + (c0 + 1),
+            (r0 + 1) * cols + c0,
+            (r0 + 1) * cols + (c0 + 1)
+        };
+        const float ws[4] = {
+            (1.0f - wc) * (1.0f - wr),
+            wc * (1.0f - wr),
+            (1.0f - wc) * wr,
+            wc * wr
+        };
+
+        float un = 0.0f, vn = 0.0f, fbn = 0.0f, wsum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int j = ids[k];
+            if (pts_next[j * 6 + 4] > 0.5f) {
+                const float w = ws[k];
+                un += w * (pts_next[j * 6 + 2] - pts_next[j * 6 + 0]);
+                vn += w * (pts_next[j * 6 + 3] - pts_next[j * 6 + 1]);
+                fbn += w * pts_next[j * 6 + 5];
+                wsum += w;
+            }
+        }
+        if (wsum < 0.25f) continue;
+        un /= wsum;
+        vn /= wsum;
+        fbn /= wsum;
+
+        const float spd = 0.5f * (hypotf(up, vp) + hypotf(un, vn));
+        if (spd < min_spd) continue;
+
+        const float acc_norm = fminf(hypotf(un - up, vn - vp) / (spd + 0.5f), 2.55f);
+        const float fb_norm = fminf((0.5f * (fbp + fbn)) / (spd + 0.5f), 2.55f);
+
+        const int ba = min(255, max(0, (int)(acc_norm * 100.0f + 0.5f)));
+        const int bf = min(255, max(0, (int)(fb_norm * 100.0f + 0.5f)));
+        atomicAdd(&h_acc[ba], 1);
+        atomicAdd(&h_fb[bf], 1);
+        atomicAdd(&s_cnt, 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int m = s_cnt;
+        if (m < 12) {
+            out_s4_slot[0] = 0.0f;
+            return;
+        }
+        const int target = (int)(0.88f * (float)(m - 1));
+        int cum_a = 0, cum_f = 0;
+        float qa = 0.0f, qf = 0.0f;
+        bool fa = false, ff = false;
+        for (int b = 0; b < 256; ++b) {
+            cum_a += h_acc[b];
+            if (!fa && cum_a > target) { qa = (float)b * 0.01f; fa = true; }
+            cum_f += h_fb[b];
+            if (!ff && cum_f > target) { qf = (float)b * 0.01f; ff = true; }
+            if (fa && ff) break;
+        }
+        out_s4_slot[0] = 0.6f * qa + 0.4f * qf;
+    }
+}
+
+// =========================================================================
+// UI Protect (60fps HUD / Text Passthrough on Dropped Source Frames)
+// =========================================================================
+// 1) Compute binary UI change mask from planar RGB float32 [0,1] (prev vs dropped):
+//    - If n_boxes > 0 (ROI-gated mode), only pixels inside at least one box [x0,y0,x1,y1]
+//      are evaluated; pixels outside boxes are forced to 0.
+//    - If n_boxes == 0 (full-frame auto diff mode), all pixels are evaluated.
+//    - Pixels with max(|dR|,|dG|,|dB|)*255 >= diff_thr are marked 1.0f.
+extern "C" __global__ void ui_diff_mask_f32(
+    const float* __restrict__ prev_rgb,
+    const float* __restrict__ drop_rgb,
+    float* __restrict__ mask_out,
+    int w, int h, int stride_plane,
+    float diff_thr,
+    const float* __restrict__ boxes_px,
+    int n_boxes)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+
+    const int idx = y * w + x;
+    if (n_boxes > 0) {
+        bool inside = false;
+        const float fx = (float)x;
+        const float fy = (float)y;
+        for (int b = 0; b < n_boxes; ++b) {
+            const float x0 = boxes_px[b * 4 + 0];
+            const float y0 = boxes_px[b * 4 + 1];
+            const float x1 = boxes_px[b * 4 + 2];
+            const float y1 = boxes_px[b * 4 + 3];
+            if (fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1) {
+                inside = true;
+                break;
+            }
+        }
+        if (!inside) {
+            mask_out[idx] = 0.0f;
+            return;
+        }
+    }
+
+    const float dr = fabsf(drop_rgb[idx] - prev_rgb[idx]);
+    const float dg = fabsf(drop_rgb[stride_plane + idx] - prev_rgb[stride_plane + idx]);
+    const float db = fabsf(drop_rgb[2 * stride_plane + idx] - prev_rgb[2 * stride_plane + idx]);
+    const float dmax = fmaxf(dr, fmaxf(dg, db)) * 255.0f;
+    mask_out[idx] = (dmax >= diff_thr) ? 1.0f : 0.0f;
+}
+
+// 2) Soft-dilated blend of dropped source UI pixels onto interpolated planar RGB [3, H, W]:
+//    Uses distance-weighted max over radius r (default 3px) so UI glyphs stay sharp
+//    inside and feather smoothly over 2px at boundaries.
+extern "C" __global__ void ui_dilate_blend_rgb_f32(
+    const float* __restrict__ mask_in,
+    const float* __restrict__ drop_rgb,
+    float* __restrict__ out_rgb,
+    int w, int h, int stride_plane,
+    int radius)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+
+    const int idx = y * w + x;
+    float alpha = mask_in[idx];
+    if (alpha < 1.0f && radius > 0) {
+        const int r = min(radius, 6);
+        const float rf = (float)r + 0.5f;
+        int y0 = max(0, y - r);
+        int y1 = min(h - 1, y + r);
+        int x0 = max(0, x - r);
+        int x1 = min(w - 1, x + r);
+        for (int yy = y0; yy <= y1; ++yy) {
+            const float dy = (float)(yy - y);
+            const int row = yy * w;
+            for (int xx = x0; xx <= x1; ++xx) {
+                if (mask_in[row + xx] > 0.5f) {
+                    const float dx = (float)(xx - x);
+                    const float dist = hypotf(dx, dy);
+                    if (dist <= rf) {
+                        // Core (<= 1.5px) stays 1.0; outer ring feathers linearly to 0
+                        float a = (dist <= 1.5f) ? 1.0f : fmaxf(0.0f, 1.0f - (dist - 1.5f) / fmaxf(1.0f, rf - 1.5f));
+                        if (a > alpha) alpha = a;
+                    }
+                }
+            }
+        }
+    }
+    if (alpha <= 0.001f) return;
+
+    const float inv = 1.0f - alpha;
+    out_rgb[idx] = alpha * drop_rgb[idx] + inv * out_rgb[idx];
+    out_rgb[stride_plane + idx] = alpha * drop_rgb[stride_plane + idx] + inv * out_rgb[stride_plane + idx];
+    out_rgb[2 * stride_plane + idx] = alpha * drop_rgb[2 * stride_plane + idx] + inv * out_rgb[2 * stride_plane + idx];
+}

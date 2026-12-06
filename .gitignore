@@ -1,0 +1,64 @@
+# 生成物 / 缓存 / 临时实验 / 视频 / 模型权重，不进版本库
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.vscode/
+
+# 运行时产物与本机配置（含本机路径）
+output/
+logs/
+cache/
+config.json
+
+# 视频与媒体素材（防止大文件与素材进库）
+*.mp4
+*.MP4
+*.mkv
+*.mov
+*.MOV
+*.avi
+*.webm
+*.ts
+*.m4v
+*.flv
+*.gif
+*.h264
+*.hevc
+*.264
+*.265
+*.ivf
+
+# 模型权重 / ONNX / TensorRT 引擎 / 编译产物
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.engine
+*.plan
+*.trt
+*.ckpt
+*.safetensors
+*.cubin
+*.zero_copy.h264
+
+# 基准测试数据、第三方克隆与本地标注（含本机私有路径）
+bench/video/
+bench/dataset_scan_cache/
+bench/dataset_labels.json
+bench/flow_bench/third_party/
+bench/flow_bench/models/
+bench/flow_bench/results/
+
+# DRBA 本地产物与权重
+DRBA/drm/
+DRBA/out/
+DRBA/upstream/weights/
+DRBA/__pycache__/
+
+# 散落的临时验证文件
+_smoke.csv
+_plan.mp4
+_cov.mp4
