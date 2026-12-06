@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import sys
 import time
-from bisect import bisect_right
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
 from .. import config, media, schedule_build
 from ..theme import C, THEME_NAMES, activate, current
 from .curve import CurveView
-from ..adapters import analysis_store, analyze_engine, drba, gimm, reloader
+from ..adapters import analysis_store, analyze_engine, drba, gimm, reloader, rife
 from ..application import render
 from ..domain.rate_cap import (RateOverride, effective_cap_fps,
                                normalize_overrides)
@@ -205,13 +204,11 @@ class MainWindow(QMainWindow):
         self._analysis_cam_jerk: list[float] = []
         self._analysis_flow_valid: list[int] = []
         self._analysis_flow_p98: list[float] = []
-        self._analysis_forensics = None
         self._analysis_started = 0.0
 
         self._run_proc: QProcess | None = None
         self._probe_proc: QProcess | None = None
         self._analysis_csv = None
-        self._analysis_forensics_csv = None
         self._fetcher: FrameFetcher | None = None
         self._gpu_proc: QProcess | None = None
         self._busy_timer = QTimer(self)
@@ -233,9 +230,6 @@ class MainWindow(QMainWindow):
         self._syncing_override_bar = False
         self._syncing_cap_ui = False
         self._last_saved_diffs_csv: Path | None = None
-        self._last_saved_forensics_csv: Path | None = None
-        self._forensics_dismissed = False
-        self._forensics_bad_frames: list[tuple[int, float]] = []
         self._ui_boxes: list[UiBox] = []
         self._output_custom: bool = False
         self._code_snapshot: dict[str, int] = reloader.snapshot_mtimes(config.PROJECT)
@@ -419,24 +413,26 @@ class MainWindow(QMainWindow):
                             self._model_changed, min_chars=14, fallback='4.22_lite')
         card.add(FieldRow('模型', self.model))
 
-        self.hybrid_box, hybrid_lay = _vbox(6)
-        self.hybrid_rife_combo = _combo(
-            config.RIFE_MODEL_LABELS.items(), str(self.cfg.get('hybrid_rife_model') or '4.22_lite'),
-            self._model_changed, min_chars=12)
-        self.hybrid_gimm_combo = _combo(
-            config.GIMM_PROFILE_LABELS.items(), str(self.cfg.get('hybrid_gimm_profile') or 'fast'),
-            self._model_changed, min_chars=12)
-        self.hybrid_hint = _hint(wrap=True)
-        for item in (FieldRow('混合主力', self.hybrid_rife_combo),
-                     FieldRow('兜底档位', self.hybrid_gimm_combo), self.hybrid_hint):
-            hybrid_lay.addWidget(item)
-        card.add(self.hybrid_box)
+        self.gimm_work_hint = _hint(wrap=True)
+        self.gimm_work_hint.setVisible(False)
+        card.add(self.gimm_work_hint)
 
-        self.dyn_check = _check(
-            '跨分辨率复用 TensorRT 引擎', self.cfg.get('engine_mode') == 'dynamic',
-            self._engine_mode_changed,
-            tip='省构建与磁盘：不再为每个分辨率建一份引擎。代价是偏离 opt 分辨率时慢 6~12%（1080p 无损失）。')
-        card.add(self.dyn_check)
+        self.rife_scale_combo = _combo(
+            [
+                ('auto', '自动（≤2K 原分 · 4K+ 0.5×）'),
+                ('1.0', '1.0× · 全分辨率光流'),
+                ('0.75', '0.75× · 均衡提速'),
+                ('0.5', '0.5× · 4K 推荐（约 4× 提速）'),
+                ('0.25', '0.25× · 极速粗流'),
+            ],
+            rife.normalize_rife_scale(self.cfg.get('rife_scale', 'auto')),
+            self._rife_scale_changed,
+            min_chars=14,
+            fallback='auto',
+            tip='全动态拆分 RIFE 引擎已默认跨分辨率复用；可调节内部光流工作分辨率，末级仍以全分辨率融合输出。',
+        )
+        self.rife_scale_row = FieldRow('RIFE 光流缩放', self.rife_scale_combo)
+        card.add(self.rife_scale_row)
 
         self.dup_spin = _dspin(0.02, 20.0, 0.05, 2, float(self.cfg['dup_threshold']), self._thresholds_changed)
         self.dup_row = FieldRow('重复阈值', self.dup_spin, '低于视为重复帧')
@@ -513,17 +509,7 @@ class MainWindow(QMainWindow):
             0.0, 10.0, 0.2, 1, float(cfg.get('shake_protect_thr', 2.0)), self._adv_detect_changed,
             enabled=(self.camera_comp_check.isChecked() or self.b2_only_check.isChecked()),
             tip='剧烈震屏自动保留阈值（相机二阶急转强度，1080p 等效像素），0 关闭。')
-        self.hybrid_flow_spin = _dspin(
-            0.5, 20.0, 0.2, 1, round(float(cfg.get('hybrid_flow_thr', 0.036)) * 100.0, 1),
-            self._adv_detect_changed, suffix=' %',
-            tip='混合路由触发 GIMM-VFI-R-P 兜底的局部大位移阈值（光流 p98 占短边百分比，默认 3.6%）。')
         card.add(FieldRow('震屏保护', self.shake_protect_spin, '0=关 · 保剧烈震屏'))
-        card.add(FieldRow('混合阈值', self.hybrid_flow_spin, '大位移切 GIMM'))
-
-        self.forensics_check = _check(
-            '伪 60fps 鉴伪检测（GPU 单趟）', bool(cfg.get('forensics_on', True)), self._adv_detect_changed,
-            tip='分析画面时同步运行纯 GPU 零拷贝四通道鉴伪（S1–S4），定位劣质补帧与破损帧。')
-        card.add(self.forensics_check)
 
         self.ui_protect_combo = _combo(
             [('off', '关闭'), ('boxes', '手选框 + 自动差分'), ('auto', '全图自动差分')],
@@ -570,8 +556,6 @@ class MainWindow(QMainWindow):
         self.cfg['camera_comp'] = self.camera_comp_check.isChecked()
         self.cfg['b2_only'] = b2_only
         self.cfg['shake_protect_thr'] = float(self.shake_protect_spin.value())
-        self.cfg['hybrid_flow_thr'] = round(float(self.hybrid_flow_spin.value()) / 100.0, 4)
-        self.cfg['forensics_on'] = self.forensics_check.isChecked()
         ui_mode = str(self.ui_protect_combo.currentData() or 'off')
         self.ui_diff_spin.setEnabled(ui_mode != 'off')
         self.cfg['ui_protect_mode'] = ui_mode
@@ -585,7 +569,6 @@ class MainWindow(QMainWindow):
                    self.cadence_spin, self.static_protect_check,
                    self.static_run_spin, self.camera_comp_check,
                    self.b2_only_check, self.shake_protect_spin,
-                   self.hybrid_flow_spin, self.forensics_check,
                    self.ui_protect_combo, self.ui_diff_spin)
         for widget in widgets:
             widget.blockSignals(True)
@@ -597,9 +580,6 @@ class MainWindow(QMainWindow):
         self.camera_comp_check.setChecked(bool(config.DEFAULTS['camera_comp']))
         self.b2_only_check.setChecked(bool(config.DEFAULTS['b2_only']))
         self.shake_protect_spin.setValue(float(config.DEFAULTS['shake_protect_thr']))
-        self.hybrid_flow_spin.setValue(
-            round(float(config.DEFAULTS['hybrid_flow_thr']) * 100.0, 1))
-        self.forensics_check.setChecked(bool(config.DEFAULTS['forensics_on']))
         ui_idx = self.ui_protect_combo.findData(str(config.DEFAULTS['ui_protect_mode']))
         if ui_idx >= 0:
             self.ui_protect_combo.setCurrentIndex(ui_idx)
@@ -609,17 +589,16 @@ class MainWindow(QMainWindow):
         self._adv_detect_changed()
 
     def _build_rhythm_card(self) -> Card:
-        card = Card('节奏策略', '四选一互斥')
+        card = Card('节奏策略', '三选一互斥')
         card.body().setSpacing(8)
         self.rhythm_mode = Segmented([
-            ('standard', '标准'), ('drba', 'DRBA'),
-            ('fps_cap', '源帧率上限'), ('repair_fake60', '伪60修复'),
+            ('standard', '标准'), ('drba', 'DRBA'), ('fps_cap', '源帧率上限'),
         ])
         self.rhythm_mode.changed.connect(self._rhythm_mode_changed)
         card.add(self.rhythm_mode)
 
         self._rhythm_std_hint = _hint(
-            '按补帧设置自动判定；手绘保拍选 DRBA，升帧压制选源帧率上限，烂补帧片选伪60修复。', wrap=True)
+            '按补帧设置自动判定；手绘保拍选 DRBA，升帧压制选源帧率上限；局部可直接在「区间编辑」指定模型与节奏。', wrap=True)
         card.add(self._rhythm_std_hint)
 
         self._rhythm_drba_box, drba_lay = _vbox(6)
@@ -651,25 +630,6 @@ class MainWindow(QMainWindow):
             cap_lay.addWidget(item)
         card.add(self._rhythm_cap_box)
 
-        self._rhythm_repair_box, rep_lay = _vbox(6)
-        self.repair_strategy_combo = _combo([
-            ('drop_parity', '全量重补（丢假相位，破损走 GIMM）'),
-            ('bad_only', '仅修破损帧（好帧保留，直走 GIMM）'),
-        ], 'drop_parity', self._repair_opts_changed)
-        self.repair_parity_combo = _combo([
-            ('auto', '自动逐镜头锁相（推荐）'), ('odd', '丢弃奇数帧 (1, 3, 5…)'), ('even', '丢弃偶数帧 (0, 2, 4…)'),
-        ], 'auto', self._repair_opts_changed)
-        self.repair_bad_spin = _dspin(
-            0.05, 3.0, 0.05, 2, float(self.cfg.get('repair_bad_thr', 0.35)), self._repair_opts_changed,
-            tip='假帧破损分阈值（S_fused）：仅修破损帧 100% 强制走 GIMM-VFI-R-P。')
-        self.repair_hint = _hint(wrap=True)
-        for item in (FieldRow('修复策略', self.repair_strategy_combo),
-                     FieldRow('假帧相位', self.repair_parity_combo),
-                     FieldRow('破损阈值', self.repair_bad_spin, '越高越保守'),
-                     self.repair_hint):
-            rep_lay.addWidget(item)
-        card.add(self._rhythm_repair_box)
-
         self._restore_rhythm_controls()
         return card
 
@@ -677,19 +637,9 @@ class MainWindow(QMainWindow):
         self._syncing_cap_ui = True
         try:
             rhythm = str(self.cfg.get('rhythm_mode') or 'standard')
-            if rhythm not in ('standard', 'drba', 'fps_cap', 'repair_fake60'):
+            if rhythm not in ('standard', 'drba', 'fps_cap'):
                 rhythm = 'drba' if self.cfg.get('drba') else 'standard'
             self.rhythm_mode.set(rhythm)
-
-            rs_idx = self.repair_strategy_combo.findData(
-                str(self.cfg.get('repair_strategy') or 'drop_parity'))
-            if rs_idx >= 0:
-                self.repair_strategy_combo.setCurrentIndex(rs_idx)
-            rp_idx = self.repair_parity_combo.findData(
-                str(self.cfg.get('repair_parity') or 'auto'))
-            if rp_idx >= 0:
-                self.repair_parity_combo.setCurrentIndex(rp_idx)
-            self.repair_bad_spin.setValue(float(self.cfg.get('repair_bad_thr', 0.35)))
 
             cap_mode = str(self.cfg.get('fps_cap_mode') or 'half')
             cap_val = float(self.cfg.get('fps_cap', 30.0))
@@ -722,28 +672,13 @@ class MainWindow(QMainWindow):
     def _is_fps_cap_on(self) -> bool:
         return self.rhythm_mode.current() == 'fps_cap'
 
-    def _is_repair_fake60_on(self) -> bool:
-        return self.rhythm_mode.current() == 'repair_fake60'
-
-    def _repair_strategy(self) -> str:
-        return str(self.repair_strategy_combo.currentData() or 'drop_parity')
-
-    def _repair_parity(self) -> str:
-        return str(self.repair_parity_combo.currentData() or 'auto')
-
-    def _repair_bad_thr(self) -> float:
-        return float(self.repair_bad_spin.value())
-
-    def _repair_opts_changed(self, *_args) -> None:
-        if self._syncing_cap_ui:
-            return
-        self.cfg['repair_strategy'] = self._repair_strategy()
-        self.cfg['repair_parity'] = self._repair_parity()
-        self.cfg['repair_bad_thr'] = self._repair_bad_thr()
-        self._refresh_rhythm_ui()
-        if self.analysis and self._is_repair_fake60_on():
-            self.curve_hint.setText('修复参数已改，正在重算…')
-            self._sched_timer.start()
+    def _override_models(self) -> tuple[str, ...]:
+        """返回手动区间里额外指定的全部去重模型列表。"""
+        out: list[str] = []
+        for ov in self._overrides:
+            if ov.model and ov.model not in out:
+                out.append(ov.model)
+        return tuple(out)
 
     def _active_fps_cap(self) -> float | None:
         """当前应传入调度表的全局源帧率上限（倍率模式或未开启时返回 None）。"""
@@ -819,18 +754,20 @@ class MainWindow(QMainWindow):
         self._rhythm_std_hint.setVisible(rhythm == 'standard')
         self._rhythm_drba_box.setVisible(rhythm == 'drba')
         self._rhythm_cap_box.setVisible(rhythm == 'fps_cap')
-        self._rhythm_repair_box.setVisible(rhythm == 'repair_fake60')
 
         # DRBA 提示
         if rhythm == 'drba':
             self.drba_value.setText(f'{self.drba_slider.value()}%')
             cur_model = str(self.model.currentData() or '4.22_lite')
+            ov_models = self._override_models()
+            has_rife_ov = any(config.is_rife_model(m) for m in ov_models)
+            has_gimm_ov = any(config.is_gimm_model(m) for m in ov_models)
             if not drba.available():
                 self.drba_hint.setText(drba.status())
                 self.drba_hint.setStyleSheet(f'color: {C["warn"]};')
-            elif config.is_gimm_model(cur_model) and self.drba_slider.value() > 0:
+            elif config.is_gimm_model(cur_model) and not has_rife_ov and self.drba_slider.value() > 0:
                 self.drba_hint.setText(
-                    '冲突：全量 GIMM-VFI 使用标量时刻，不支持 DRBA。请改选 RIFE / 混合路由，或把强度拉到 0%。')
+                    '冲突：全量 GIMM-VFI 使用标量时刻，不支持 DRBA。请改选 RIFE，或把强度拉到 0%。')
                 self.drba_hint.setStyleSheet(f'color: {C["warn"]};')
             else:
                 self.drba_hint.setStyleSheet('')
@@ -840,9 +777,9 @@ class MainWindow(QMainWindow):
                     self.drba_hint.setText(
                         '注意：去重模式会先删掉重复帧，DRBA 救不回原拍数。保手绘节奏请切到「倍率」。')
                     self.drba_hint.setStyleSheet(f'color: {C["warn"]};')
-                elif config.is_hybrid_model(cur_model):
+                elif has_gimm_ov or (config.is_gimm_model(cur_model) and has_rife_ov):
                     self.drba_hint.setText(
-                        '混合路由下 DRBA 作用于 RIFE 常规帧，大位移 GIMM 兜底帧使用标量时刻。')
+                        'DRBA 作用于 RIFE 区间，手动指定为 GIMM-VFI 的区间使用标量时刻。')
                 else:
                     self.drba_hint.setText('强度越高，逐像素插值时刻的偏移越大；适合手绘动画一拍二/三。')
 
@@ -869,59 +806,9 @@ class MainWindow(QMainWindow):
                 self.cap_hint.setText(
                     f'上限 ≤ {eff:g} fps（结合既有节拍防错位，保留转场、真静止与一拍三/更多；与 DRBA 互斥）。')
 
-        # 伪 60fps 修复提示
-        if rhythm == 'repair_fake60':
-            cur_model = str(self.model.currentData() or '4.22_lite')
-            sched = getattr(self, '_sched', None)
-            rep = sched.forensics_report if sched is not None else None
-            if self.mode.current() == 'classic':
-                self.repair_hint.setText(
-                    '注意：「倍率」模式不会抽帧修复，请切到「自动调度」。')
-                self.repair_hint.setStyleSheet(f'color: {C["warn"]};')
-            elif config.is_rife_model(cur_model):
-                self.repair_hint.setText(
-                    '提示：当前模型为纯 RIFE，大位移烂帧可能再次补坏，建议改选「混合路由」或「GIMM-VFI-R-P」。')
-                self.repair_hint.setStyleSheet(f'color: {C["warn"]};')
-            elif self.analysis is None:
-                self.repair_hint.setStyleSheet('')
-                self.repair_hint.setText('请先点「分析画面」完成 GPU 四通道鉴伪与奇偶锁相。')
-            elif rep is None and self._repair_parity() == 'auto':
-                self.repair_hint.setText(
-                    '当前分析缓存无鉴伪数据：请重跑「分析画面」，或手动指定奇/偶假帧相位。')
-                self.repair_hint.setStyleSheet(f'color: {C["warn"]};')
-            elif rep is not None and not rep.has_fake_frames and self._repair_parity() == 'auto':
-                self.repair_hint.setText(
-                    f'未检出明显伪 60fps（鉴伪分 {rep.fake_score:.2f}）；如确为补帧片可手动选定奇/偶相位。')
-                self.repair_hint.setStyleSheet(f'color: {C["warn"]};')
-            else:
-                self.repair_hint.setStyleSheet('')
-                repaired = sched.repaired_frames if sched is not None else 0
-                g_cnt = sched.repair_gimm_frames if sched is not None else 0
-                par_txt = (rep.parity_label if (rep is not None and self._repair_parity() == 'auto')
-                           else ('奇数帧' if self._repair_parity() == 'odd' else '偶数帧'))
-                if self._repair_strategy() == 'bad_only':
-                    self.repair_hint.setText(
-                        f'锁定 {par_txt} · 仅重补 {repaired} 帧严重破损（100% 直走 GIMM-VFI-R-P），其余原帧无损保留。')
-                else:
-                    self.repair_hint.setText(
-                        f'锁定 {par_txt} · 全量重补 {repaired} 帧（其中 {g_cnt} 帧高破损强制 GIMM 兜底）。')
-
-    def _hybrid_rife_model(self) -> str:
-        return str(self.hybrid_rife_combo.currentData() or '4.22_lite')
-
-    def _hybrid_gimm_profile(self) -> str:
-        return str(self.hybrid_gimm_combo.currentData() or 'fast')
-
-    def _hybrid_flow_thr(self) -> float:
-        return round(float(self.hybrid_flow_spin.value()) / 100.0, 4)
-
     def _model_changed(self, *_args) -> None:
         model = str(self.model.currentData() or '4.22_lite')
-        h_rife = self._hybrid_rife_model()
-        h_gimm = self._hybrid_gimm_profile()
         self.cfg['model'] = model
-        self.cfg['hybrid_rife_model'] = h_rife
-        self.cfg['hybrid_gimm_profile'] = h_gimm
         self._refresh_model_controls()
         self._refresh_engine_badge()
         self._refresh_rhythm_ui()
@@ -929,37 +816,126 @@ class MainWindow(QMainWindow):
         if self.analysis:
             self._render_analysis()
 
+    def _gimm_work_summary(self) -> str:
+        """汇总当前视频下已启用的 GIMM 动态光流工作尺寸（与引擎计算口径完全一致）。"""
+        model = str(self.model.currentData() or '4.22_lite')
+        extra = self._override_models()
+        active_gimm: list[str] = []
+        for m in (model, *extra):
+            if config.is_gimm_model(m) and m not in active_gimm:
+                active_gimm.append(m)
+        if not active_gimm:
+            return ''
+        if not self.info:
+            return 'GIMM 全动态 O(N)：导入视频后按像素预算等比计算流场尺寸（横竖屏共用 6 份引擎）。'
+        mod = config.model_modulo(model, extra)
+        pw = (self.info.width + mod - 1) // mod * mod
+        ph = (self.info.height + mod - 1) // mod * mod
+        parts: list[str] = []
+        clamped_note = False
+        for m in active_gimm:
+            req_prof = config.gimm_profile_for(m) or 'fast'
+            eff_prof = gimm.effective_profile(req_prof, pw, ph)
+            w_ds, h_ds = gimm.compute_work_dims(pw, ph, eff_prof)
+            mpx = (w_ds * h_ds) / 1e6
+            if req_prof == 'quality' and eff_prof == 'fast':
+                clamped_note = True
+                parts.append(f'{w_ds}×{h_ds}（{mpx:.2f} Mpx）')
+            elif len(active_gimm) > 1 or not config.is_gimm_model(model):
+                tag = 'Quality' if req_prof == 'quality' else 'Fast'
+                parts.append(f'{tag} {w_ds}×{h_ds}（{mpx:.2f} Mpx）')
+            else:
+                parts.append(f'{w_ds}×{h_ds}（{mpx:.2f} Mpx）')
+        prefix = '区间 GIMM 动态流场：' if not config.is_gimm_model(model) else 'GIMM 动态流场：'
+        if clamped_note:
+            return prefix + ' · '.join(parts) + '（像素面积低于 Quality 预算，自动按 Fast 等比运行）'
+        return prefix + ' · '.join(parts) + '（等比无拉伸 · 6 份 O(N) 引擎共用）'
+
+    def _refresh_gimm_combo_labels(self) -> None:
+        """按当前视频画幅刷新全局与区间模型下拉中的 GIMM 实际流场尺寸文案。"""
+        model = str(self.model.currentData() or '4.22_lite')
+        extra = self._override_models()
+        if self.info:
+            mod = config.model_modulo(model, extra)
+            pw = (self.info.width + mod - 1) // mod * mod
+            ph = (self.info.height + mod - 1) // mod * mod
+            wf, hf = gimm.compute_work_dims(pw, ph, 'fast')
+            eff_q = gimm.effective_profile('quality', pw, ph)
+            wq, hq = gimm.compute_work_dims(pw, ph, eff_q)
+            main_labels = {
+                'gimm_fast': f'GIMM-VFI-R-P · Fast（{wf}×{hf}）',
+                'gimm_quality': (
+                    f'GIMM-VFI-R-P · Quality（{wq}×{hq} · 降档Fast）'
+                    if eff_q == 'fast' else f'GIMM-VFI-R-P · Quality（{wq}×{hq}）'
+                ),
+            }
+            ov_labels = {
+                'gimm_fast': f'GIMM Fast ({wf}×{hf})',
+                'gimm_quality': (
+                    f'GIMM Quality ({wq}×{hq}·Fast)'
+                    if eff_q == 'fast' else f'GIMM Quality ({wq}×{hq})'
+                ),
+            }
+        else:
+            main_labels = {
+                'gimm_fast': config.MODEL_LABELS['gimm_fast'],
+                'gimm_quality': config.MODEL_LABELS['gimm_quality'],
+            }
+            ov_labels = {
+                'gimm_fast': 'GIMM Fast',
+                'gimm_quality': 'GIMM Quality',
+            }
+        for combo, mapping in ((self.model, main_labels), (self.ov_model, ov_labels)):
+            combo.blockSignals(True)
+            try:
+                for key, label in mapping.items():
+                    idx = combo.findData(key)
+                    if idx >= 0 and combo.itemText(idx) != label:
+                        combo.setItemText(idx, label)
+            finally:
+                combo.blockSignals(False)
+
+    def _rife_work_summary(self) -> str:
+        """当前视频使用 RIFE 且发生光流缩放时，显示实际工作分辨率。"""
+        if not self.info:
+            return ''
+        model = str(self.model.currentData() or '4.22_lite')
+        extra = self._override_models()
+        active_rife = [m for m in (model, *extra) if config.is_rife_model(m)]
+        if not active_rife:
+            return ''
+        scale_val = rife.normalize_rife_scale(self.rife_scale_combo.currentData())
+        mod = config.model_modulo(model, extra)
+        pw = (self.info.width + mod - 1) // mod * mod
+        ph = (self.info.height + mod - 1) // mod * mod
+        wf, hf = rife.compute_rife_work_dims(pw, ph, scale_val, active_rife[0])
+        if (wf, hf) == (pw, ph):
+            return ''
+        eff_s = rife.resolve_rife_scale(pw, ph, scale_val)
+        tag = f'auto → {eff_s:g}×' if scale_val == 'auto' else f'{eff_s:g}×'
+        return f'RIFE 光流工作尺寸：{wf}×{hf}（{tag}，末级全分辨率 {pw}×{ph} 融合）'
+
     def _refresh_model_controls(self) -> None:
         model = str(self.model.currentData() or '4.22_lite')
-        is_hybrid = config.is_hybrid_model(model)
-        is_gimm_only = config.is_gimm_model(model)
-        self.hybrid_box.setVisible(is_hybrid)
-        self.dyn_check.setEnabled(not is_gimm_only)
-        if is_gimm_only:
-            self.dyn_check.setToolTip('GIMM-VFI-R-P 已内置跨分辨率锚定工作引擎，无需按分辨率重建。')
+        has_rife = config.is_rife_model(model) or any(
+            config.is_rife_model(m) for m in self._override_models())
+        self.rife_scale_combo.setEnabled(has_rife)
+        if not has_rife:
+            self.rife_scale_combo.setToolTip(
+                '当前仅启用 GIMM-VFI-R-P（自带动态像素预算流场）；切换到 RIFE 或在区间指定 RIFE 时可用。')
         else:
-            self.dyn_check.setToolTip(
-                '省构建与磁盘：不再为每个分辨率建一份 RIFE 引擎。'
-                '代价是偏离 opt 分辨率时慢 6~12%（1080p 无损失）。')
-        if is_hybrid:
-            h_rife = self._hybrid_rife_model()
-            h_gimm = self._hybrid_gimm_profile()
-            w = self.info.width if self.info else 0
-            h = self.info.height if self.info else 0
-            eff_prof = gimm.effective_profile(h_gimm, w, h)
-            w_ds, h_ds = gimm.profile_dims(eff_prof)
-            note = f'常规帧走 RIFE {h_rife}，大位移自动切 GIMM {eff_prof.capitalize()}（{w_ds}×{h_ds}，±1 帧迟滞）。'
-            if h_gimm == 'quality' and eff_prof == 'fast':
-                note += ' 低分辨率自动按 Fast 运行。'
-            sched = getattr(self, '_sched', None)
-            if sched is not None and sched.hybrid_active_gaps > 0:
-                note += (f' 预标 GIMM {sched.hybrid_gimm_gaps} 处'
-                         + (f' / 待在线复核 {sched.hybrid_verify_gaps} 处'
-                            if sched.hybrid_verify_gaps else '') + '。')
-            self.hybrid_hint.setText(note)
+            self.rife_scale_combo.setToolTip(
+                '全动态拆分 RIFE 引擎已默认跨分辨率复用；可调节内部光流工作分辨率，末级仍以全分辨率融合输出。')
+        self._refresh_gimm_combo_labels()
+        notes = [s for s in (self._rife_work_summary(), self._gimm_work_summary()) if s]
+        summary = '\n'.join(notes)
+        self.gimm_work_hint.setVisible(bool(summary))
+        if summary:
+            self.gimm_work_hint.setText(summary)
 
-    def _engine_mode_changed(self, *_args) -> None:
-        self.cfg['engine_mode'] = 'dynamic' if self.dyn_check.isChecked() else 'static'
+    def _rife_scale_changed(self, *_args) -> None:
+        self.cfg['rife_scale'] = rife.normalize_rife_scale(self.rife_scale_combo.currentData())
+        self._refresh_model_controls()
         self._refresh_engine_badge()
         if self.analysis:
             self._render_analysis()
@@ -1045,35 +1021,27 @@ class MainWindow(QMainWindow):
         self._fetcher.failed.connect(lambda _i: self.curve.set_loading(False))
         body.addWidget(self.curve, 1)
 
-        self.forensics_label = _hint()
-        self.forensics_label.setStyleSheet(f'color: {C["warn"]}; font-weight: 600;')
-        self.forensics_fix_all_btn = _btn(
-            '一键全量修复', lambda: self._apply_quick_repair('drop_parity'), name='Ghost',
-            tip='切至「伪60修复（全量重补）」并自动选用「混合路由（RIFE + GIMM-VFI-R-P）」。')
-        self.forensics_fix_bad_btn = _btn(
-            '仅修破损帧(GIMM)', lambda: self._apply_quick_repair('bad_only'), name='Ghost',
-            tip='只重补破损最严重的假帧并 100% 强制走 GIMM-VFI-R-P，其余好帧原样保留！')
-        self.forensics_jump_btn = _btn('定位烂帧', self._jump_next_bad_frame, name='Ghost', tip='跳转到下一处破损假帧')
-        self.forensics_close_btn = _btn('×', self._dismiss_forensics_banner, name='Ghost', tip='忽略本次提示', fixed_w=26)
-        self.forensics_banner = _row_box(
-            (self.forensics_label, 1), self.forensics_fix_all_btn,
-            self.forensics_fix_bad_btn, self.forensics_jump_btn, self.forensics_close_btn,
-            spacing=6, margins=(6, 4, 6, 4))
-        self.forensics_banner.setVisible(False)
-        card.add(self.forensics_banner)
-
         self.ov_combo = QComboBox()
-        self.ov_combo.setMinimumWidth(190)
+        self.ov_combo.setMinimumWidth(180)
         self.ov_combo.currentIndexChanged.connect(self._ov_combo_changed)
         self.ov_mode = _combo([
-            ('native', '原帧率（全保留）'), ('auto', '自动（不限上限）'),
-            ('cap', '指定上限'), ('static', '强制静止'),
-        ], 'native', self._ov_mode_changed)
+            ('inherit', '节奏: 跟随全局'), ('native', '原帧率（全保留）'),
+            ('auto', '自动（不限上限）'), ('cap', '指定上限'), ('static', '强制静止'),
+        ], 'inherit', self._ov_mode_changed)
         self.ov_fps_spin = _dspin(1.0, 240.0, 1.0, 2, 30.0, self._ov_fps_changed, suffix=' fps')
+        self.ov_model = _combo([
+            ('', '模型: 跟随全局'),
+            ('4.22_lite', 'RIFE 4.22 lite'),
+            ('4.17_lite', 'RIFE 4.17 lite'),
+            ('4.26_heavy', 'RIFE 4.26 heavy'),
+            ('gimm_fast', 'GIMM Fast'),
+            ('gimm_quality', 'GIMM Quality'),
+        ], '', self._ov_model_changed, tip='单独为该区间指定补帧模型（跟随全局则沿用右侧全局模型）')
         self.ov_del_btn = _btn('删除', self._ov_delete_selected, name='Ghost')
         self.ov_clear_btn = _btn('清空', self._ov_clear_all, name='Ghost')
         self.override_bar = _row_box(
-            (self.ov_combo, 1), self.ov_mode, self.ov_fps_spin, self.ov_del_btn, self.ov_clear_btn,
+            (self.ov_combo, 1), self.ov_mode, self.ov_fps_spin, self.ov_model,
+            self.ov_del_btn, self.ov_clear_btn,
             spacing=6, margins=(0, 2, 0, 0))
         self.override_bar.setVisible(False)
         card.add(self.override_bar)
@@ -1147,14 +1115,6 @@ class MainWindow(QMainWindow):
         index = self.model.findData(key)
         if index >= 0:
             self.model.setCurrentIndex(index)
-        hr_idx = self.hybrid_rife_combo.findData(
-            self.cfg.get('hybrid_rife_model') or config.DEFAULTS['hybrid_rife_model'])
-        if hr_idx >= 0:
-            self.hybrid_rife_combo.setCurrentIndex(hr_idx)
-        hg_idx = self.hybrid_gimm_combo.findData(
-            self.cfg.get('hybrid_gimm_profile') or config.DEFAULTS['hybrid_gimm_profile'])
-        if hg_idx >= 0:
-            self.hybrid_gimm_combo.setCurrentIndex(hg_idx)
         self._refresh_model_controls()
         mode = self.cfg.get('mode') or 'classic'
         if mode not in ('classic', 'auto', 'target', 'csv'):
@@ -1204,41 +1164,34 @@ class MainWindow(QMainWindow):
 
     def _refresh_engine_badge(self) -> None:
         model = str(self.model.currentData() or '4.22_lite')
-        h_rife = self._hybrid_rife_model()
-        h_gimm = self._hybrid_gimm_profile()
-        gimm_prof = config.gimm_profile_for(model, h_gimm)
-        if gimm_prof is not None:
-            w = self.info.width if self.info else 0
-            h = self.info.height if self.info else 0
-            eff_prof = gimm.effective_profile(gimm_prof, w, h)
-            if not gimm.available(eff_prof):
-                self.engine_badge.setText('GIMM 资产缺失')
-                self.engine_badge.setObjectName('BadgeWarn')
-                self.engine_badge.setToolTip(gimm.status(eff_prof))
-                self._repolish(self.engine_badge)
-                return
-        if not self.info:
-            if config.is_gimm_model(model) and gimm_prof is not None:
-                ready = gimm.engines_ready(gimm_prof)
-                self.engine_badge.setText('引擎已缓存' if ready else '待构建引擎')
-                self.engine_badge.setObjectName('BadgeGood' if ready else 'BadgeWarn')
-                self.engine_badge.setToolTip(gimm.status(gimm_prof))
-            else:
-                self.engine_badge.setText('引擎 —')
-                self.engine_badge.setObjectName('Badge')
-                self.engine_badge.setToolTip('导入视频后检查引擎缓存')
-            self._repolish(self.engine_badge)
-            return
+        extra = self._override_models()
+        all_models = (model, *extra)
+        w = self.info.width if self.info else 0
+        h = self.info.height if self.info else 0
+        for m in all_models:
+            gimm_prof = config.gimm_profile_for(m)
+            if gimm_prof is not None:
+                eff_prof = gimm.effective_profile(gimm_prof, w, h)
+                if not gimm.available(eff_prof):
+                    self.engine_badge.setText('GIMM 资产缺失')
+                    self.engine_badge.setObjectName('BadgeWarn')
+                    self.engine_badge.setToolTip(gimm.status(eff_prof))
+                    self._repolish(self.engine_badge)
+                    return
         from ..adapters import engines
         pred = engines.predict(
-            model, self.info.width, self.info.height,
-            dynamic=self.dyn_check.isChecked(),
-            hybrid_rife=h_rife, hybrid_gimm=h_gimm,
+            model, w, h,
+            dynamic=True,
+            extra_models=extra,
         )
         if pred.seconds == 0.0 and pred.confident:
             self.engine_badge.setText('引擎已缓存')
             self.engine_badge.setObjectName('BadgeGood')
-            self.engine_badge.setToolTip(pred.detail)
+            notes = [pred.detail]
+            for extra_note in (self._rife_work_summary(), self._gimm_work_summary()):
+                if extra_note:
+                    notes.append(extra_note)
+            self.engine_badge.setToolTip('\n'.join(notes))
         else:
             self.engine_badge.setText('待构建引擎')
             self.engine_badge.setObjectName('BadgeWarn')
@@ -1261,8 +1214,6 @@ class MainWindow(QMainWindow):
         self.curve.apply_theme()
         self.spinner.apply_theme()
         self._refresh_rhythm_ui()
-        if hasattr(self, 'forensics_label'):
-            self.forensics_label.setStyleSheet(f'color: {C["warn"]}; font-weight: 600;')
         if self.analysis:
             self._render_analysis()
 
@@ -1301,10 +1252,19 @@ class MainWindow(QMainWindow):
             self._build_schedule()
             self._render_analysis()
 
+    def _active_overrides(self) -> tuple[RateOverride, ...]:
+        """当前模式生效的手动区间：倍率模式不改节奏，但保留各区间指定的补帧模型。"""
+        if self.mode.current() == 'classic':
+            return tuple(
+                RateOverride(o.start_frame, o.end_frame, 'inherit', None, o.model)
+                for o in self._overrides if o.model
+            )
+        return tuple(self._overrides)
+
     def _schedule_signature(self) -> tuple:
         info = self.info
         cap = self._active_fps_cap()
-        active_ov = () if self.mode.current() == 'classic' else tuple(self._overrides)
+        active_ov = self._active_overrides()
         return (
             str(info.path) if info else '',
             getattr(info, 'frames', None),
@@ -1322,12 +1282,8 @@ class MainWindow(QMainWindow):
             self.camera_comp_check.isChecked(),
             self.b2_only_check.isChecked(),
             round(self.shake_protect_spin.value(), 2),
-            self._hybrid_flow_thr(),
             self.rhythm_mode.current(),
             round(cap, 4) if cap is not None else None,
-            self._repair_strategy() if self._is_repair_fake60_on() else '',
-            self._repair_parity() if self._is_repair_fake60_on() else '',
-            round(self._repair_bad_thr(), 3) if self._is_repair_fake60_on() else 0.0,
             active_ov,
         )
 
@@ -1354,21 +1310,17 @@ class MainWindow(QMainWindow):
         # 丢掉重复帧、在原位置补一帧真的，帧数与时长都不变
         target = self._target_fps() or (self.info.fps or 60.0)
         cap_fps = self._active_fps_cap()
-        repair_mode = (
-            self._repair_strategy()
-            if (self._is_repair_fake60_on() and self.mode.current() != 'classic')
-            else None
-        )
-        active_ov = () if self.mode.current() == 'classic' else self._overrides
+        active_ov = self._active_overrides()
+        is_classic = (self.mode.current() == 'classic')
         self._schedule_sig = self._schedule_signature()
         try:
             sched = schedule_build.build(
                 self.analysis.diffs,
                 fps=self.analysis.fps,
                 out_fps=float(target),
-                dup_thr=self.dup_spin.value(),
+                dup_thr=(0.0 if is_classic else self.dup_spin.value()),
                 scene_thr=self.scene_spin.value(),
-                adaptive=self.adapt_check.isChecked(),
+                adaptive=(False if is_classic else self.adapt_check.isChecked()),
                 chroma=self.analysis.chroma or None,
                 box_diffs=self.analysis.box_diffs or None,
                 peak_tiles=self.analysis.peak_tiles or None,
@@ -1383,17 +1335,12 @@ class MainWindow(QMainWindow):
                 fade_drift_thr=float(self.fade_drift_spin.value()),
                 cadence_ratio=float(self.cadence_spin.value()),
                 static_min_run=int(self.static_run_spin.value()),
-                static_protect=self.static_protect_check.isChecked(),
+                static_protect=(False if is_classic else self.static_protect_check.isChecked()),
                 camera_comp=self.camera_comp_check.isChecked(),
                 b2_only=self.b2_only_check.isChecked(),
                 shake_protect_thr=float(self.shake_protect_spin.value()),
                 fps_cap=cap_fps,
                 overrides=active_ov,
-                hybrid_flow_thr=self._hybrid_flow_thr(),
-                forensics=self.analysis.forensics,
-                repair_mode=repair_mode,
-                repair_parity=self._repair_parity(),
-                repair_bad_thr=self._repair_bad_thr(),
             )
         except Exception as exc:  # noqa: BLE001
             self.schedule_path = None
@@ -1408,11 +1355,10 @@ class MainWindow(QMainWindow):
             self._append_log(f'调度表写入失败：{exc}')
             return
         self.schedule_path = csv_target
-        rule = ('伪60修复·仅修破损' if repair_mode == 'bad_only' else
-                '伪60修复·全量重补' if repair_mode == 'drop_parity' else
-                ('镜头自适应·仅B2光流' if (self.adapt_check.isChecked() and self.b2_only_check.isChecked()) else
-                 '镜头自适应' if self.adapt_check.isChecked() else '全局阈值'))
-        if cap_fps is not None and repair_mode is None:
+        rule = ('倍率全保留' if is_classic else
+                '镜头自适应·仅B2光流' if (self.adapt_check.isChecked() and self.b2_only_check.isChecked()) else
+                '镜头自适应' if self.adapt_check.isChecked() else '全局阈值')
+        if cap_fps is not None:
             rule += f' · 上限≤{cap_fps:g}fps'
         if active_ov:
             rule += f' · 手动{len(active_ov)}段'
@@ -1462,11 +1408,6 @@ class MainWindow(QMainWindow):
         self._overrides = []
         self._selected_override = -1
         self._last_saved_diffs_csv = None
-        self._last_saved_forensics_csv = None
-        self._analysis_forensics = None
-        self._forensics_dismissed = False
-        self._forensics_bad_frames = []
-        self.forensics_banner.setVisible(False)
         if self._fetcher is not None:
             self._fetcher.cancel()
         self.curve.set_loading(False)
@@ -1489,6 +1430,7 @@ class MainWindow(QMainWindow):
         self.info = None
         for label in (self.src_res, self.src_fps, self.src_frames, self.src_codec):
             label.setText('—')
+        self._refresh_model_controls()
         self._start_probe(path)
 
     def _start_probe(self, path: str) -> None:
@@ -1585,9 +1527,6 @@ class MainWindow(QMainWindow):
             self.curve.set_ui_boxes(self._ui_boxes)
             self.ui_clear_btn.setEnabled(bool(self._ui_boxes))
             self._last_saved_diffs_csv = cached.diffs_file
-            self._last_saved_forensics_csv = cached.forensics_file
-            self._forensics_dismissed = False
-            self._forensics_bad_frames = []
             self.export_btn.setEnabled(True)
             self.edit_regions_btn.setEnabled(True)
             self.ui_box_btn.setEnabled(True)
@@ -1598,12 +1537,6 @@ class MainWindow(QMainWindow):
                 f'· {cached.backend}')
             self._build_schedule()
             self._render_analysis()
-            sched = getattr(self, '_sched', None)
-            rep = sched.forensics_report if sched is not None else None
-            if rep is not None and rep.has_fake_frames:
-                self._append_log(
-                    f'⚠ 检测到伪 60fps 补帧痕迹：鉴伪分 {rep.fake_score:.2f} · '
-                    f'假帧相位 {rep.parity_label} · 可疑烂帧 {len(rep.top_bad_frames(None, self._repair_bad_thr()))} 处')
         else:
             legacy_ov = analysis_store.inspect_legacy_overrides(
                 self.info.path, info=self.info)
@@ -1653,8 +1586,6 @@ class MainWindow(QMainWindow):
             return config.OUTPUT_DIR / 'out.mp4'
         suffix = config.output_suffix(
             str(self.model.currentData() or '4.22_lite'),
-            hybrid_rife=self._hybrid_rife_model(),
-            hybrid_gimm=self._hybrid_gimm_profile(),
             encoder=str(self.encoder_combo.currentData() or 'hevc_nvenc'),
             cq=int(self.cq_spin.value()),
         )
@@ -1701,15 +1632,10 @@ class MainWindow(QMainWindow):
         self._analysis_cam_jerk = []
         self._analysis_flow_valid = []
         self._analysis_flow_p98 = []
-        self._analysis_forensics = None
         self._analysis_buf = LineBuffer()
         self._analysis_err = LineBuffer()
         self._analysis_csv = analysis_store.diffs_path(self.info.path)
         self._analysis_csv.parent.mkdir(parents=True, exist_ok=True)
-        self._analysis_forensics_csv = (
-            analysis_store.forensics_path(self.info.path)
-            if self.forensics_check.isChecked() else None
-        )
         proc = QProcess(self)
         proc.setWorkingDirectory(str(config.PROJECT))
         proc.setProcessChannelMode(QProcess.SeparateChannels)
@@ -1718,9 +1644,7 @@ class MainWindow(QMainWindow):
         proc.readyReadStandardError.connect(self._analysis_stderr)
         proc.finished.connect(self._analysis_finished)
         proc.errorOccurred.connect(lambda err: self._append_log(f'分析进程异常：{err}'))
-        argv = analyze_engine.command(
-            python, self.info.path, self._analysis_csv,
-            forensics_csv=self._analysis_forensics_csv)
+        argv = analyze_engine.command(python, self.info.path, self._analysis_csv)
         proc.start(argv[0], argv[1:])
         self._analysis_proc = proc
         self._analysis_started = time.perf_counter()
@@ -1728,9 +1652,7 @@ class MainWindow(QMainWindow):
         self.analyze_btn.setText('分析中…')
         self.status_label.setText('正在分析画面…')
         self.curve.set_empty_message('正在分析画面', '可在底部查看进度。')
-        self._append_log(
-            '分析后端：引擎（NVDEC + CUDA 全分辨率'
-            + (' + GPU 伪60鉴伪' if self._analysis_forensics_csv else '') + '）')
+        self._append_log('分析后端：引擎（NVDEC + CUDA 全分辨率双通道）')
         self.spinner.start()
         self._busy_start('分析中…')
         self._busy_started = time.perf_counter()
@@ -1791,12 +1713,6 @@ class MainWindow(QMainWindow):
         self._analysis_cam_jerk = data.cam_jerk
         self._analysis_flow_valid = data.flow_valid
         self._analysis_flow_p98 = data.flow_p98
-        f_path, self._analysis_forensics_csv = self._analysis_forensics_csv, None
-        self._last_saved_forensics_csv = f_path
-        self._analysis_forensics = (
-            analyze_engine.read_forensics(f_path) if f_path is not None else None)
-        self._forensics_dismissed = False
-        self._forensics_bad_frames = []
         self._apply_analysis(elapsed, 'engine')
 
     def _apply_analysis(self, elapsed: float, backend: str = 'engine') -> None:
@@ -1814,8 +1730,7 @@ class MainWindow(QMainWindow):
             cam_mag=list(self._analysis_cam_mag),
             cam_jerk=list(self._analysis_cam_jerk),
             flow_valid=list(self._analysis_flow_valid),
-            flow_p98=list(self._analysis_flow_p98),
-            forensics=self._analysis_forensics)
+            flow_p98=list(self._analysis_flow_p98))
         self._overrides = normalize_overrides(
             self._overrides, self.analysis.total_frames)
         if self._selected_override >= len(self._overrides):
@@ -1833,7 +1748,6 @@ class MainWindow(QMainWindow):
                 overrides=self._overrides,
                 ui_boxes=self._ui_boxes,
                 diffs_csv=self._last_saved_diffs_csv,
-                forensics_csv=self._last_saved_forensics_csv,
             )
             if saved is not None:
                 self._append_log(f'已保存分析历史缓存：{saved.name}')
@@ -1844,12 +1758,6 @@ class MainWindow(QMainWindow):
             f'分析完成：{len(self._analysis_diffs) + 1} 帧 / {elapsed:.1f}s · {rule}')
         self._build_schedule()
         self._render_analysis()
-        sched = getattr(self, '_sched', None)
-        rep = sched.forensics_report if sched is not None else None
-        if rep is not None and rep.has_fake_frames:
-            self._append_log(
-                f'⚠ 检测到伪 60fps 补帧痕迹：鉴伪分 {rep.fake_score:.2f} · '
-                f'假帧相位 {rep.parity_label} · 可疑烂帧 {len(rep.top_bad_frames(None, self._repair_bad_thr()))} 处')
 
     def _read_engine_csv(self) -> analyze_engine.EngineDiffs:
         """引擎导出的 CSV（兼容 3 列与 7 列多特征）→ EngineDiffs。"""
@@ -1901,17 +1809,14 @@ class MainWindow(QMainWindow):
             self.curve.set_cuts(stats['cuts'])
         self.curve.set_overrides(
             self._overrides, self.analysis.fps or 60.0, self._selected_override)
-        self._refresh_forensics_ui()
         self._refresh_override_bar()
         self._refresh_rhythm_ui()
-        is_repair = self._is_repair_fake60_on() and self.mode.current() != 'classic'
-        rule = ('伪60修复·仅修破损' if (is_repair and self._repair_strategy() == 'bad_only') else
-                '伪60修复·全量重补' if is_repair else
-                ('镜头自适应·仅B2光流' if (self.adapt_check.isChecked() and self.b2_only_check.isChecked()) else
-                 '镜头自适应' if self.adapt_check.isChecked() else '全局阈值'))
-        if cap_fps is not None and not is_repair:
+        rule = ('倍率全保留' if self.mode.current() == 'classic' else
+                '镜头自适应·仅B2光流' if (self.adapt_check.isChecked() and self.b2_only_check.isChecked()) else
+                '镜头自适应' if self.adapt_check.isChecked() else '全局阈值')
+        if cap_fps is not None:
             rule += f' · 源上限≤{cap_fps:g}fps'
-        if self._overrides and self.mode.current() != 'classic':
+        if self._overrides:
             rule += f' · 手动{len(self._overrides)}段'
         if sched is not None and sched.hold_mask:
             total_gaps = max(1, len(sched.hold_mask))
@@ -1956,12 +1861,11 @@ class MainWindow(QMainWindow):
         from ..application import estimate as estimate_mod
         drba_on = self._is_drba_on()
         model = str(self.model.currentData() or '4.22_lite')
-        h_rife = self._hybrid_rife_model()
-        h_gimm = self._hybrid_gimm_profile()
-        dynamic = self.dyn_check.isChecked()
+        extra_models = self._override_models()
+        rife_scale = rife.normalize_rife_scale(self.rife_scale_combo.currentData())
         build = engines.predict(
-            model, width, height, dynamic,
-            hybrid_rife=h_rife, hybrid_gimm=h_gimm)
+            model, width, height, True,
+            extra_models=extra_models)
         # 只有"已缓存"或"同形状有实测"才把构建时间算进总数；未知就不算，也不猜
         lead = estimate_mod.STARTUP_SECONDS + (build.seconds or 0.0)
         note = build.detail if build.seconds else ('首次构建耗时未知，未计入'
@@ -1969,20 +1873,27 @@ class MainWindow(QMainWindow):
         infer_insert = numbers['infer_insert'] if numbers else stats['insert']
         est_numbers = {'keep': stats['keep_all'] + (stats['insert'] - infer_insert),
                        'insert': infer_insert}
-        gimm_ratio = None
-        if self._is_repair_fake60_on() and self._repair_strategy() == 'bad_only':
-            gimm_ratio = 1.0
-        elif sched is not None and sched.hybrid_active_gaps > 0 and sched.hybrid_verify_gaps == 0:
-            gimm_ratio = sched.hybrid_gimm_gaps / float(sched.hybrid_active_gaps)
+        model_counts: dict[str, int] | None = None
+        if sched is not None and sched.model_route:
+            counts: dict[str, int] = {}
+            rows = sched.rows()
+            for pos, (_idx, cnt) in enumerate(rows[:-1]):
+                next_idx = rows[pos + 1][0]
+                if cnt > 0 and next_idx not in sched.static_keep:
+                    m_name = sched.model_route.get(next_idx, model)
+                    counts[m_name] = counts.get(m_name, 0) + cnt
+            if counts:
+                model_counts = counts
         seconds = estimate_mod.estimate_seconds(
             est_numbers, width, height, model, drba=drba_on, startup=lead,
-            hybrid_rife=h_rife, hybrid_gimm=h_gimm, gimm_ratio=gimm_ratio)
+            model_counts=model_counts, rife_scale=rife_scale)
         self.tile_time.set(_human(seconds))
         self.tile_time.setToolTip(estimate_mod.explain(
             est_numbers, width, height, model, drba=drba_on,
-            startup=lead, note=note,
-            hybrid_rife=h_rife, hybrid_gimm=h_gimm, gimm_ratio=gimm_ratio))
+            startup=lead, note=note, model_counts=model_counts,
+            rife_scale=rife_scale))
         self._refresh_model_controls()
+        self._refresh_engine_badge()
 
     def _curve_hover(self, moment: float, value: float) -> None:
         # 悬停只更新读数，不移动帧预览（预览改为点击定位）
@@ -1991,74 +1902,9 @@ class MainWindow(QMainWindow):
     def _curve_click(self, moment: float, value: float) -> None:
         """点击曲线：画面就地铺在时间线底层，曲线作为半透明遮罩叠在上面。"""
         self._pinned_moment = float(moment)
+        self.curve.focus_time(self._pinned_moment)
         self.hover_label.setText(f'定位 {moment:.2f} s · {value:.0f} fps')
         self._show_frame_at(moment)
-
-    # ------------------------------------------------------------ 伪 60fps 鉴伪横幅与快捷修复
-
-    def _refresh_forensics_ui(self) -> None:
-        sched = getattr(self, '_sched', None)
-        rep = sched.forensics_report if sched is not None else None
-        fps = (self.analysis.fps if self.analysis else 60.0) or 60.0
-        if rep is None or not (rep.has_fake_frames or self._is_repair_fake60_on()):
-            self._forensics_bad_frames = []
-            self.forensics_banner.setVisible(False)
-            self.curve.set_bad_frames([])
-            return
-        thr = self._repair_bad_thr()
-        self._forensics_bad_frames = sorted(rep.top_bad_frames(limit=None, min_score=thr))
-        self.curve.set_bad_frames([f / fps for f, _s in self._forensics_bad_frames])
-        if rep.has_fake_frames and not self._forensics_dismissed:
-            scope = '' if rep.is_fake else '局部'
-            self.forensics_label.setText(
-                f'⚠ 检出{scope}伪 60fps（鉴伪分 {rep.fake_score:.2f} · 假帧：{rep.parity_label} · '
-                f'破损 ≥{thr:.2f} 共 {len(self._forensics_bad_frames)} 帧）')
-            self.forensics_jump_btn.setEnabled(bool(self._forensics_bad_frames))
-            self.forensics_banner.setVisible(True)
-        else:
-            self.forensics_banner.setVisible(False)
-
-    def _apply_quick_repair(self, strategy: str) -> None:
-        """一键切至「伪60修复」，若当前模型为纯 RIFE 则自动切到「混合路由」。"""
-        if self.mode.current() == 'classic':
-            self._mode_changed('auto')
-        cur_model = str(self.model.currentData() or '4.22_lite')
-        if config.is_rife_model(cur_model):
-            idx_hyb = self.model.findData('hybrid')
-            if idx_hyb >= 0:
-                self.model.setCurrentIndex(idx_hyb)
-        self._syncing_cap_ui = True
-        try:
-            idx_s = self.repair_strategy_combo.findData(strategy)
-            if idx_s >= 0:
-                self.repair_strategy_combo.setCurrentIndex(idx_s)
-            idx_p = self.repair_parity_combo.findData('auto')
-            if idx_p >= 0:
-                self.repair_parity_combo.setCurrentIndex(idx_p)
-            self.cfg['repair_strategy'] = strategy
-            self.cfg['repair_parity'] = 'auto'
-        finally:
-            self._syncing_cap_ui = False
-        self._rhythm_mode_changed('repair_fake60')
-        label = '仅修破损帧（直走 GIMM）' if strategy == 'bad_only' else '全量重补（混合路由）'
-        self._append_log(f'已切换至「伪60修复 · {label}」并启用混合路由，可直接点「开始补帧」。')
-
-    def _jump_next_bad_frame(self) -> None:
-        frames = self._forensics_bad_frames
-        if not frames or not self.info:
-            return
-        fps = self.info.fps or 60.0
-        current = round(self._pinned_moment * fps)
-        pos = bisect_right(frames, current, key=lambda item: item[0]) % len(frames)
-        frame_idx, score = frames[pos]
-        self._pinned_moment = frame_idx / fps
-        self._show_frame_at(self._pinned_moment)
-        self.status_label.setText(
-            f'烂帧 #{pos + 1}/{len(frames)} · 第 {frame_idx} 帧（伪帧分 {score:.2f}）')
-
-    def _dismiss_forensics_banner(self) -> None:
-        self._forensics_dismissed = True
-        self.forensics_banner.setVisible(False)
 
     # ------------------------------------------------------------ 曲线手动区间
 
@@ -2126,14 +1972,18 @@ class MainWindow(QMainWindow):
         t0 = ov.start_frame / fps
         t1 = ov.end_frame / fps
         if ov.mode == 'native':
-            tag = f'原{fps:g}fps'
+            rhythm_tag = f'原{fps:g}fps'
         elif ov.mode == 'cap':
-            tag = f'≤{ov.resolved_cap(fps):g}fps'
+            rhythm_tag = f'≤{ov.resolved_cap(fps):g}fps'
         elif ov.mode == 'static':
-            tag = '静止'
+            rhythm_tag = '静止'
+        elif ov.mode == 'auto':
+            rhythm_tag = '自动'
         else:
-            tag = '自动'
-        return f'#{idx + 1}  {t0:.2f}–{t1:.2f}s ({ov.start_frame}–{ov.end_frame}帧) · {tag}'
+            rhythm_tag = '跟随全局'
+        m_tag = config.MODEL_SHORT_LABELS.get(ov.model or '', '')
+        tail = f'{rhythm_tag} · {m_tag}' if m_tag else rhythm_tag
+        return f'#{idx + 1}  {t0:.2f}–{t1:.2f}s ({ov.start_frame}–{ov.end_frame}帧) · {tail}'
 
     def _refresh_override_bar(self) -> None:
         has_an = self.analysis is not None
@@ -2150,6 +2000,7 @@ class MainWindow(QMainWindow):
                 self.ov_combo.setEnabled(False)
                 self.ov_mode.setEnabled(False)
                 self.ov_fps_spin.setVisible(False)
+                self.ov_model.setEnabled(False)
                 self.ov_del_btn.setEnabled(False)
                 self.ov_clear_btn.setEnabled(False)
                 return
@@ -2170,6 +2021,10 @@ class MainWindow(QMainWindow):
             self.ov_fps_spin.setEnabled(is_cap)
             if is_cap:
                 self.ov_fps_spin.setValue(ov.resolved_cap(fps))
+            self.ov_model.setEnabled(True)
+            model_idx = self.ov_model.findData(ov.model or '')
+            if model_idx >= 0:
+                self.ov_model.setCurrentIndex(model_idx)
             self.ov_del_btn.setEnabled(True)
             self.ov_clear_btn.setEnabled(True)
         finally:
@@ -2211,12 +2066,11 @@ class MainWindow(QMainWindow):
         total = self.analysis.total_frames
         f0 = max(0, min(int(round(min(t0, t1) * fps)), total - 1))
         f1 = max(f0 + 1, min(int(round(max(t0, t1) * fps)), total))
-        # 智能默认策略：开了全局「源帧率上限」或「伪60修复」时，框选默认保护纯特效/原画段为原帧率；
-        # 没开全局上限时，框选默认将该段压到压制帧率的一半。
-        if self._is_fps_cap_on() or self._is_repair_fake60_on():
-            created = RateOverride(f0, f1, 'native', None)
+        # 开全局「源帧率上限」时框选默认保护该段原帧率；其余默认「跟随全局」（方便直接给局部换模型或再改节奏）
+        if self._is_fps_cap_on():
+            created = RateOverride(f0, f1, 'native', None, None)
         else:
-            created = RateOverride(f0, f1, 'cap', round(fps / 2.0, 3))
+            created = RateOverride(f0, f1, 'inherit', None, None)
         self._apply_override_change(self._overrides + [created], select_target=created)
 
     def _on_region_selected(self, idx: int) -> None:
@@ -2231,7 +2085,7 @@ class MainWindow(QMainWindow):
         f0 = max(0, min(int(round(min(t0, t1) * fps)), total - 1))
         f1 = max(f0 + 1, min(int(round(max(t0, t1) * fps)), total))
         old = self._overrides[idx]
-        updated = RateOverride(f0, f1, old.mode, old.fps)
+        updated = RateOverride(f0, f1, old.mode, old.fps, old.model)
         # 移到列表末尾再规整，保证拖动的这段优先覆盖被它压到的旧区间
         new_list = [o for i, o in enumerate(self._overrides) if i != idx] + [updated]
         self._apply_override_change(new_list, select_target=updated)
@@ -2248,6 +2102,7 @@ class MainWindow(QMainWindow):
         # 切换下拉时同步预览该区间起点画面，方便肉眼核对
         fps = self.analysis.fps or 60.0
         self._pinned_moment = self._overrides[combo_idx].start_frame / fps
+        self.curve.focus_time(self._pinned_moment)
         self._show_frame_at(self._pinned_moment)
 
     def _ov_mode_changed(self, *_args) -> None:
@@ -2256,11 +2111,11 @@ class MainWindow(QMainWindow):
         idx = self._selected_override
         if not (0 <= idx < len(self._overrides)):
             return
-        mode = str(self.ov_mode.currentData() or 'native')
+        mode = str(self.ov_mode.currentData() or 'inherit')
         old = self._overrides[idx]
         fps = self.analysis.fps or 60.0
         new_fps = (old.resolved_cap(fps) if mode == 'cap' else None)
-        updated = RateOverride(old.start_frame, old.end_frame, mode, new_fps)
+        updated = RateOverride(old.start_frame, old.end_frame, mode, new_fps, old.model)
         new_list = list(self._overrides)
         new_list[idx] = updated
         self._apply_override_change(new_list, select_target=updated)
@@ -2274,7 +2129,21 @@ class MainWindow(QMainWindow):
         old = self._overrides[idx]
         if old.mode != 'cap':
             return
-        updated = RateOverride(old.start_frame, old.end_frame, 'cap', float(value))
+        updated = RateOverride(old.start_frame, old.end_frame, 'cap', float(value), old.model)
+        new_list = list(self._overrides)
+        new_list[idx] = updated
+        self._apply_override_change(new_list, select_target=updated)
+
+    def _ov_model_changed(self, *_args) -> None:
+        if self._syncing_override_bar or not self.analysis:
+            return
+        idx = self._selected_override
+        if not (0 <= idx < len(self._overrides)):
+            return
+        raw_model = str(self.ov_model.currentData() or '').strip()
+        model_val = raw_model if raw_model in config.ALL_MODELS else None
+        old = self._overrides[idx]
+        updated = RateOverride(old.start_frame, old.end_frame, old.mode, old.fps, model_val)
         new_list = list(self._overrides)
         new_list[idx] = updated
         self._apply_override_change(new_list, select_target=updated)
@@ -2300,6 +2169,7 @@ class MainWindow(QMainWindow):
         index = int(round(self._pinned_moment * fps)) + delta
         index = max(0, min(index, max(0, self.info.frames - 1)))
         self._pinned_moment = index / fps
+        self.curve.focus_time(self._pinned_moment)
         self._show_frame_at(self._pinned_moment)
 
     def _show_frame_at(self, moment: float) -> None:
@@ -2374,11 +2244,6 @@ class MainWindow(QMainWindow):
             text = '正常运动'
         if index > 0 and dc > 4.0 and dy > 0.30 and sched is None:
             text += '（颜色在变）'
-        if (sched is not None and sched.forensics_report is not None
-                and 0 <= index < len(sched.forensics_report.s_fused)):
-            fs = sched.forensics_report.s_fused[index]
-            if fs >= 0.20:
-                extra += f' · 伪帧分 {fs:.2f}'
         self.hover_label.setText(
             f'帧 {index}/{total} · {index / fps:.2f}s · '
             f'|ΔY| {dy:.2f} · |ΔU|+|ΔV| {dc:.1f}{extra} → {text}')
@@ -2454,15 +2319,18 @@ class MainWindow(QMainWindow):
             self._build_schedule()
 
         cur_model = str(self.model.currentData() or '4.22_lite')
-        h_rife = self._hybrid_rife_model()
-        h_gimm = self._hybrid_gimm_profile()
-        gimm_prof = config.gimm_profile_for(cur_model, h_gimm)
-        eff_gimm_prof = (
-            gimm.effective_profile(gimm_prof, self.info.width, self.info.height)
-            if gimm_prof is not None else None
-        )
-        gimm_ok = gimm.available(eff_gimm_prof) if eff_gimm_prof is not None else True
-        gimm_msg = gimm.status(eff_gimm_prof) if eff_gimm_prof is not None else ''
+        ov_models = self._override_models()
+        gimm_ok = True
+        gimm_msg = ''
+        for m in (cur_model, *ov_models):
+            gimm_prof = config.gimm_profile_for(m)
+            if gimm_prof is not None:
+                eff_gimm_prof = gimm.effective_profile(
+                    gimm_prof, self.info.width, self.info.height)
+                if not gimm.available(eff_gimm_prof):
+                    gimm_ok = False
+                    gimm_msg = gimm.status(eff_gimm_prof)
+                    break
 
         plan = render.plan_render(render.RenderOptions(
             mode=mode,
@@ -2476,17 +2344,14 @@ class MainWindow(QMainWindow):
             source_fps=self.info.fps or 60.0,
             multiplier=int(self.mult_spin.value()),
             target_fps=self._target_fps(),
-            dynamic_engine=self.dyn_check.isChecked(),
+            rife_scale=rife.normalize_rife_scale(self.rife_scale_combo.currentData()),
             skip_static=(float(self.skip_spin.value())
                          if self.skip_check.isChecked() else 0.0),
             drba=self._is_drba_on(),
             drba_strength=self.drba_slider.value() / 100.0,
             fps_cap_enabled=self._is_fps_cap_on(),
-            repair_fake60_enabled=self._is_repair_fake60_on(),
             has_overrides=bool(self._overrides),
-            hybrid_rife_model=h_rife,
-            hybrid_gimm_profile=h_gimm,
-            hybrid_flow_thr=self._hybrid_flow_thr(),
+            override_models=ov_models,
             gimm_available=gimm_ok,
             gimm_reason=gimm_msg,
             drba_available=drba.available(),
@@ -2687,7 +2552,6 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
         for widget in (self.drop, self.mode, self.model,
-                       self.hybrid_rife_combo, self.hybrid_gimm_combo,
                        self.dup_spin,
                        self.scene_spin, self.encoder_combo, self.cq_spin, self.output_edit,
                        self.target_spin, self.analyze_btn,
@@ -2695,18 +2559,13 @@ class MainWindow(QMainWindow):
                        self.cadence_spin, self.static_protect_check,
                        self.static_run_spin, self.camera_comp_check,
                        self.b2_only_check, self.shake_protect_spin,
-                       self.hybrid_flow_spin,
-                       self.forensics_check, self.ui_protect_combo,
+                       self.ui_protect_combo,
                        self.ui_diff_spin, self.ui_clear_btn,
                        self.adv_reset_btn, self.refresh_btn,
                        self.rhythm_mode, self.drba_slider,
                        self.cap_preset, self.cap_spin,
-                       self.repair_strategy_combo, self.repair_parity_combo,
-                       self.repair_bad_spin,
-                       self.forensics_fix_all_btn, self.forensics_fix_bad_btn,
-                       self.forensics_jump_btn,
                        self.edit_regions_btn, self.ui_box_btn, self.ov_combo, self.ov_mode,
-                       self.ov_fps_spin, self.ov_del_btn, self.ov_clear_btn):
+                       self.ov_fps_spin, self.ov_model, self.ov_del_btn, self.ov_clear_btn):
             widget.setEnabled(not running)
         if not running:
             self.static_run_spin.setEnabled(self.static_protect_check.isChecked())
@@ -2761,7 +2620,7 @@ class MainWindow(QMainWindow):
             globals()['normalize_overrides'] = _rc.normalize_overrides
             if self._overrides:
                 self._overrides = [
-                    _rc.RateOverride(ov.start_frame, ov.end_frame, ov.mode, ov.fps)
+                    _rc.RateOverride(ov.start_frame, ov.end_frame, ov.mode, ov.fps, ov.model)
                     for ov in self._overrides
                 ]
             if self.analysis is not None:
@@ -2780,7 +2639,6 @@ class MainWindow(QMainWindow):
                     cam_jerk=self.analysis.cam_jerk,
                     flow_valid=self.analysis.flow_valid,
                     flow_p98=self.analysis.flow_p98,
-                    forensics=self.analysis.forensics,
                 )
         except Exception as exc:  # noqa: BLE001
             self.status_label.setText('热重载失败，请查看日志')

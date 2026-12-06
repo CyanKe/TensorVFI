@@ -15,17 +15,23 @@ QHD = (2560, 1440)
 
 class ScaleTest(unittest.TestCase):
     def test_1080p_hits_measured_value(self) -> None:
-        """1080p 下 4.22_lite 的插值单价应落在实测的 13.00 ms 附近。"""
+        """1080p 下 4.22_lite 的全动态拆分 FP16 单价应落在实测的 7.07 ms 附近。"""
         stats = {'keep': 0, 'insert': 100}
         seconds = estimate.estimate_seconds(stats, *FULL_HD, '4.22_lite')
         per_frame = (seconds - estimate.STARTUP_SECONDS) / 100 * 1000
-        self.assertAlmostEqual(per_frame, 13.00, delta=0.05)
+        self.assertAlmostEqual(per_frame, 7.07, delta=0.05)
 
     def test_1440p_hits_measured_value(self) -> None:
         stats = {'keep': 0, 'insert': 100}
         seconds = estimate.estimate_seconds(stats, *QHD, '4.22_lite')
         per_frame = (seconds - estimate.STARTUP_SECONDS) / 100 * 1000
-        self.assertAlmostEqual(per_frame, 20.73, delta=0.05)
+        self.assertAlmostEqual(per_frame, 13.01, delta=0.05)
+
+    def test_4k_auto_scale_faster_than_full_scale(self) -> None:
+        stats = {'keep': 0, 'insert': 100}
+        t_auto = estimate.estimate_seconds(stats, 3840, 2160, '4.22_lite', rife_scale='auto')
+        t_full = estimate.estimate_seconds(stats, 3840, 2160, '4.22_lite', rife_scale='1.0')
+        self.assertLess(t_auto, t_full)
 
     def test_scaling_is_monotonic(self) -> None:
         stats = {'keep': 10, 'insert': 90}

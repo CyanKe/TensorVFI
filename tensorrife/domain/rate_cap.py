@@ -7,11 +7,12 @@
    * 保留比上限更低的运动拍数（一拍三/一拍四/一拍五）与真静止段（绝不强制减半）；
    * 对非整数倍压制（如 24→60 3:2 pulldown）优先结合既有重复帧/节拍判定锁定真实相位，
      仅在仍有超额密度的片段上以最优相位动态规划压到目标速率上限。
-2. 「手动区间覆写」：在分析曲线上选中任意时间段，局部设为：
-   * ``native``：强制原帧率全保留（保护纯 60fps 特效不被压低）；
-   * ``auto``  ：解除全局上限，按默认判定处理；
-   * ``cap``   ：单独指定该段的帧率上限；
-   * ``static``：强制标为真静止段（保留首尾边界，渲染零推理复制）。
+2. 「手动区间覆写」：在分析曲线上选中任意时间段，局部指定节奏规则与可选补帧模型：
+   * ``inherit``：跟随全局节奏（可仅覆写该段的补帧模型，不打断全局上限/去重判定）；
+   * ``native`` ：强制原帧率全保留（保护纯 60fps 特效不被压低）；
+   * ``auto``   ：解除全局上限，按默认判定处理；
+   * ``cap``    ：单独指定该段的帧率上限；
+   * ``static`` ：强制标为真静止段（保留首尾边界，渲染零推理复制）。
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from .policy.base import (
 
 __all__ = [
     'OVERRIDE_MODES',
+    'OVERRIDE_MODELS',
     'RateOverride',
     'normalize_overrides',
     'override_to_dict',
@@ -37,14 +39,23 @@ __all__ = [
     'effective_cap_fps',
     'resolve_cap_ratio',
     'apply_rate_cap_and_overrides',
+    'resolve_keep_models',
 ]
 
-OVERRIDE_MODES = ('native', 'auto', 'cap', 'static')
+OVERRIDE_MODES = ('inherit', 'native', 'auto', 'cap', 'static')
+OVERRIDE_MODELS = ('4.17_lite', '4.22_lite', '4.26_heavy', 'gimm_fast', 'gimm_quality')
+
+
+def _clean_model(value: object) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    return text if text in OVERRIDE_MODELS else None
 
 
 @dataclass(frozen=True)
 class RateOverride:
-    """时间线上的单段手动帧率规则。
+    """时间线上的单段手动规则（节奏覆写 + 可选模型覆写）。
 
     区间语义：``[start_frame, end_frame)``，对应间隙索引
     ``range(start_frame, min(end_frame, num_gaps))``。
@@ -52,8 +63,9 @@ class RateOverride:
 
     start_frame: int
     end_frame: int
-    mode: str = 'native'
+    mode: str = 'inherit'
     fps: float | None = None
+    model: str | None = None
 
     def resolved_cap(self, source_fps: float) -> float:
         """``mode == 'cap'`` 时解析实际帧率上限（缺省取源帧率的一半）。"""
@@ -71,6 +83,7 @@ def override_to_dict(item: RateOverride) -> dict[str, object]:
         'fps': (round(float(item.fps), 4)
                 if item.mode == 'cap' and item.fps is not None and item.fps > 0
                 else None),
+        'model': _clean_model(item.model),
     }
 
 
@@ -99,8 +112,9 @@ def override_from_dict(data: object) -> RateOverride | None:
                     fps_val = min(max(parsed, 1.0), 240.0)
             except (TypeError, ValueError):
                 fps_val = None
+    model_val = _clean_model(data.get('model'))
     return RateOverride(start_frame=start, end_frame=end,
-                        mode=mode, fps=fps_val)
+                        mode=mode, fps=fps_val, model=model_val)
 
 
 def normalize_overrides(overrides: list[RateOverride] | tuple[RateOverride, ...],
@@ -122,7 +136,8 @@ def normalize_overrides(overrides: list[RateOverride] | tuple[RateOverride, ...]
             continue
         fps = (float(raw.fps) if raw.mode == 'cap' and raw.fps is not None
                and math.isfinite(raw.fps) and raw.fps > 0 else None)
-        cur = RateOverride(s, e, raw.mode, fps)
+        model = _clean_model(raw.model)
+        cur = RateOverride(s, e, raw.mode, fps, model)
         next_list: list[RateOverride] = []
         for old in resolved:
             if old.end_frame <= cur.start_frame or old.start_frame >= cur.end_frame:
@@ -130,10 +145,10 @@ def normalize_overrides(overrides: list[RateOverride] | tuple[RateOverride, ...]
                 continue
             if old.start_frame < cur.start_frame:
                 next_list.append(RateOverride(
-                    old.start_frame, cur.start_frame, old.mode, old.fps))
+                    old.start_frame, cur.start_frame, old.mode, old.fps, old.model))
             if old.end_frame > cur.end_frame:
                 next_list.append(RateOverride(
-                    cur.end_frame, old.end_frame, old.mode, old.fps))
+                    cur.end_frame, old.end_frame, old.mode, old.fps, old.model))
         next_list.append(cur)
         resolved = next_list
     resolved.sort(key=lambda o: (o.start_frame, o.end_frame))
@@ -579,20 +594,21 @@ def apply_rate_cap_and_overrides(
     n = len(gaps)
     total_frames = n + 1
     norm_ov = normalize_overrides(overrides, total_frames)
+    rhythm_ov = [o for o in norm_ov if o.mode != 'inherit']
     has_global_cap = (global_cap_fps is not None
                       and math.isfinite(global_cap_fps)
                       and 0.0 < global_cap_fps < source_fps - 1e-3)
-    has_cap_ov = any(o.mode == 'cap' for o in norm_ov)
+    has_cap_ov = any(o.mode == 'cap' for o in rhythm_ov)
 
-    if not has_global_cap and not norm_ov:
+    if not has_global_cap and not rhythm_ov:
         return list(normal_hold), [False] * n, [False] * n
 
-    # 1. 为每个间隙分配规则：(mode, cap_fps)
+    # 1. 为每个间隙分配规则：(mode, cap_fps)；inherit 区间保持全局规则且不切段
     default_rule: tuple[str, float | None] = (
         ('cap', float(global_cap_fps)) if has_global_cap else ('auto', None)
     )
     gap_rules: list[tuple[str, float | None]] = [default_rule] * n
-    for ov in norm_ov:
+    for ov in rhythm_ov:
         g_start = max(0, min(ov.start_frame, n))
         g_end = max(0, min(ov.end_frame, n))
         rule = (ov.mode, ov.resolved_cap(source_fps) if ov.mode == 'cap' else None)
@@ -687,3 +703,47 @@ def apply_rate_cap_and_overrides(
             forced_static[i] = False
 
     return final_hold, forced_static, forced_native
+
+
+def resolve_keep_models(
+    keep: list[int],
+    overrides: list[RateOverride] | tuple[RateOverride, ...],
+    total_frames: int,
+    *,
+    static_keep: set[int] | frozenset[int] = frozenset(),
+) -> dict[int, str]:
+    """按手动区间的 ``model`` 覆写，为调度表的每个有效保留帧间隙分配补帧模型。
+
+    返回值以「后一保留帧索引 ``cur_frame``」为键，与 ``schedule.csv`` 的
+    ``Chroma`` / ``Static`` / ``Model`` 列语义完全一致（描述 ``[prev_frame, cur_frame)``）。
+    未命中任何模型覆写的间隙不写入字典（渲染时使用全局 ``--model``）。
+    """
+    if len(keep) < 2 or not overrides:
+        return {}
+    norm_ov = normalize_overrides(overrides, total_frames)
+    model_ovs = [o for o in norm_ov if o.model in OVERRIDE_MODELS]
+    if not model_ovs:
+        return {}
+    out: dict[int, str] = {}
+    j = 0
+    m = len(model_ovs)
+    for idx in range(1, len(keep)):
+        prev_f = keep[idx - 1]
+        cur_f = keep[idx]
+        if cur_f in static_keep or cur_f <= prev_f:
+            continue
+        while j < m and model_ovs[j].end_frame <= prev_f:
+            j += 1
+        best_model: str | None = None
+        best_overlap = 0
+        k = j
+        while k < m and model_ovs[k].start_frame < cur_f:
+            ov = model_ovs[k]
+            overlap = min(ov.end_frame, cur_f) - max(ov.start_frame, prev_f)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_model = ov.model
+            k += 1
+        if best_model is not None:
+            out[cur_f] = best_model
+    return out

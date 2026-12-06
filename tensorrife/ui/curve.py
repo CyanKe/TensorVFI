@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import math
+
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPixmap, QTransform, QFont
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (QGraphicsPixmapItem, QGraphicsRectItem,
                                QHBoxLayout, QLabel, QStackedWidget,
                                QVBoxLayout, QWidget)
 
+from .. import config
 from ..domain.rate_cap import RateOverride
 from ..domain.ui_mask import UiBox
 from ..theme import C
@@ -61,26 +64,37 @@ def snap_to_cuts(moment: float, cuts: list[float], span: float,
     return best_t, snapped
 
 
-def _override_style(mode: str) -> tuple[str, int]:
+def _override_style(item: RateOverride) -> tuple[str, int]:
     """不同手动区间模式的色带主色与填充透明度。"""
-    if mode == 'native':
+    if item.mode == 'native':
         return C['good'], 54
-    if mode == 'cap':
+    if item.mode == 'cap':
         return C['warn'], 58
-    if mode == 'static':
+    if item.mode == 'static':
         return C['muted'], 64
+    if item.mode == 'inherit':
+        return (C['cyan'], 52) if item.model else (C['curve'], 38)
     return C['curve'], 48
 
 
 def _override_badge(item: RateOverride, source_fps: float) -> str:
     if item.mode == 'native':
-        return f'原{source_fps:g}fps'
-    if item.mode == 'cap':
+        rhythm = f'原{source_fps:g}fps'
+    elif item.mode == 'cap':
         cap = item.resolved_cap(source_fps)
-        return f'≤{cap:g}fps'
-    if item.mode == 'static':
-        return '静止'
-    return '自动'
+        rhythm = f'≤{cap:g}fps'
+    elif item.mode == 'static':
+        rhythm = '静止'
+    elif item.mode == 'auto':
+        rhythm = '自动'
+    else:
+        rhythm = ''
+    model_tag = config.MODEL_SHORT_LABELS.get(item.model or '', '')
+    if rhythm and model_tag:
+        return f'{rhythm} · {model_tag}'
+    if model_tag:
+        return model_tag
+    return rhythm or '跟随全局'
 
 
 class CurveView(QWidget):
@@ -205,11 +219,16 @@ class CurveView(QWidget):
         self.playhead_strip.setVisible(False)
         self.strip_plot.addItem(self.playhead_strip)
 
-        # 伪 60fps 破损假帧标记点（贴在底部条带顶部，不遮挡视频预览）
-        self.bad_markers = pg.ScatterPlotItem(size=7, symbol='t', pxMode=True)
-        self.bad_markers.setZValue(15)
-        self.strip_plot.addItem(self.bad_markers)
-        self._bad_times: list[float] = []
+        # 当前预览/定位帧标记线（点击曲线、步进帧、定位烂帧时同步显示）
+        self._pinned_line = pg.InfiniteLine(angle=90, movable=False)
+        self._pinned_line.setZValue(18)
+        self._pinned_line.setVisible(False)
+        self.fps_plot.addItem(self._pinned_line)
+
+        self._pinned_line_strip = pg.InfiniteLine(angle=90, movable=False)
+        self._pinned_line_strip.setZValue(18)
+        self._pinned_line_strip.setVisible(False)
+        self.strip_plot.addItem(self._pinned_line_strip)
 
         for plot in (self.fps_plot.getPlotItem(), self.strip_plot.getPlotItem()):
             plot.hideButtons()          # 去掉 "A"（自动量程）与菜单按钮
@@ -220,9 +239,10 @@ class CurveView(QWidget):
         self._frame_item.setZValue(-1000)
         self._frame_item.setOpacity(0.55)      # 让曲线在上面依然清楚
         self._frame_item.setVisible(False)
-        self.fps_plot.getPlotItem().addItem(self._frame_item)
-        self.fps_plot.getPlotItem().vb.sigRangeChanged.connect(
-            lambda *_: self._place_frame())
+        self.fps_plot.getPlotItem().addItem(self._frame_item, ignoreBounds=True)
+        fps_vb = self.fps_plot.getPlotItem().vb
+        fps_vb.sigRangeChanged.connect(lambda *_: self._place_frame())
+        fps_vb.sigResized.connect(lambda *_: self._place_frame())
         self.strip_item = None
         # 取帧是异步的：等的时候在绘图区右下角挂一个「转圈 + 文字」
         self._loading = QWidget(self)
@@ -304,11 +324,13 @@ class CurveView(QWidget):
         head = pg.mkPen(C['playhead'], width=2)
         self.playhead.setPen(head)
         self.playhead_strip.setPen(head)
+        pinned = pg.mkPen(C['warn'], width=1.4, style=Qt.DashLine)
+        self._pinned_line.setPen(pinned)
+        self._pinned_line_strip.setPen(pinned)
         self.played.setBrush(pg.mkBrush(_qc(C['played'], C['played_alpha'])))
         top = self.fps_plot.getViewBox().viewRange()[1][1]
         self.thirty_line.setVisible(bool(C.get('show_guide')) and top > 34)
         self.set_cuts(self._cut_times)
-        self.set_bad_frames(self._bad_times)
         if self._overrides:
             self.set_overrides(self._overrides, self._source_fps,
                                self._selected_override)
@@ -335,8 +357,6 @@ class CurveView(QWidget):
             keys.append(('┄', '源帧率', C['muted']))
         if self.thirty_line.isVisible() and not self.cap_line.isVisible():
             keys.append(('··', '30 fps', C['warn']))
-        if self._bad_times:
-            keys.append(('▼', f'破损假帧({len(self._bad_times)})', C['bad']))
         if self._overrides:
             keys.append(('■', f'手动区间({len(self._overrides)})', C['good']))
         if self._ui_boxes:
@@ -381,12 +401,13 @@ class CurveView(QWidget):
         self._xs, self._ys = [], []
         self.curve.setData([], [])
         self.set_cuts([])
-        self.set_bad_frames([])
         self.set_cap_fps(None)
         self.set_overrides([], 60.0, -1)
         self.crosshair.setVisible(False)
         self._snap_line.setVisible(False)
         self._draft_region.setVisible(False)
+        self._pinned_line.setVisible(False)
+        self._pinned_line_strip.setVisible(False)
         self.set_playhead(None)
 
     def set_cap_fps(self, cap_fps: float | None) -> None:
@@ -397,22 +418,6 @@ class CurveView(QWidget):
             self.cap_line.setVisible(True)
         else:
             self.cap_line.setVisible(False)
-        self._update_legend()
-
-    def set_bad_frames(self, moments: list[float]) -> None:
-        """在底部密度条带上标出伪 60fps 破损假帧位置。"""
-        self._bad_times = [float(t) for t in moments]
-        if self._bad_times:
-            self.bad_markers.setData(
-                x=self._bad_times,
-                y=[0.84] * len(self._bad_times),
-                brush=pg.mkBrush(C['bad']),
-                pen=pg.mkPen(None),
-            )
-            self.bad_markers.setVisible(True)
-        else:
-            self.bad_markers.setData([], [])
-            self.bad_markers.setVisible(False)
         self._update_legend()
 
     def set_edit_mode(self, enabled: bool) -> None:
@@ -426,6 +431,50 @@ class CurveView(QWidget):
             self._snap_line.setVisible(False)
             self._draft_region.setVisible(False)
             self._dragging_new = False
+
+    def _apply_view_limits(self, span: float, y_top: float) -> None:
+        """锁住时间线 X/Y 缩放和平移边界，防止滚轮把时间轴缩爆导致预览图被冻结压扁。"""
+        eff_span = max(1e-3, float(span))
+        pad = max(1e-4, eff_span * 0.012)
+        x_min = -pad
+        x_max = eff_span + pad
+        max_x_range = x_max - x_min
+        min_x_range = min(eff_span, max(0.05, 4.0 / max(1.0, self._source_fps)))
+        eff_top = max(1.0, float(y_top))
+        y_pad = max(0.5, eff_top * 0.03)
+        self.fps_plot.getPlotItem().vb.setLimits(
+            xMin=x_min, xMax=x_max,
+            minXRange=min_x_range, maxXRange=max_x_range,
+            yMin=-y_pad, yMax=eff_top + y_pad,
+            minYRange=eff_top, maxYRange=eff_top + 2.0 * y_pad,
+        )
+        self.strip_plot.getPlotItem().vb.setLimits(
+            xMin=x_min, xMax=x_max,
+            minXRange=min_x_range, maxXRange=max_x_range,
+            yMin=-0.01, yMax=1.01,
+            minYRange=1.0, maxYRange=1.02,
+        )
+
+    def focus_time(self, moment: float) -> None:
+        """在时间线上标出当前预览帧位置；若已放大且该时刻在视野外，则保持倍率平移过去。"""
+        t = max(0.0, min(float(moment), max(0.0, self._span)))
+        self._pinned_line.setPos(t)
+        self._pinned_line.setVisible(True)
+        self._pinned_line_strip.setPos(t)
+        self._pinned_line_strip.setVisible(True)
+        vb = self.fps_plot.getPlotItem().vb
+        (x0, x1), _yr = vb.viewRange()
+        view_span = x1 - x0
+        if not math.isfinite(view_span) or view_span <= 0:
+            return
+        if view_span < self._span * 0.98:
+            margin = view_span * 0.05
+            if t < x0 + margin or t > x1 - margin:
+                pad = max(1e-4, self._span * 0.012)
+                x_min = -pad
+                x_max = self._span + pad
+                new_x0 = max(x_min, min(t - view_span * 0.5, x_max - view_span))
+                self.fps_plot.setXRange(new_x0, new_x0 + view_span, padding=0.0)
 
     def set_data(self, xs: list[float], ys: list[float], target_fps: float,
                  duration: float = 0.0, density: list[float] | None = None,
@@ -441,6 +490,7 @@ class CurveView(QWidget):
             self._source_fps = float(source_fps)
         self.curve.setData(xs, ys)
         top = max(target_fps * 1.06, max(ys) * 1.06 if ys else target_fps)
+        self._apply_view_limits(new_span, top)
         self.fps_plot.setYRange(0, top, padding=0.02)
         if was_empty or abs(new_span - old_span) > 0.25:
             self.fps_plot.setXRange(0, new_span, padding=0.01)
@@ -453,6 +503,8 @@ class CurveView(QWidget):
             self.source_line.setPos(source_fps)
         if density:
             self._draw_strip(density, new_span)
+        if self._frame_pix is not None and not self._frame_pix.isNull():
+            self._place_frame()
         self._reposition_region_labels()
         self._update_legend()
 
@@ -463,7 +515,7 @@ class CurveView(QWidget):
         if self.strip_item is None:
             self.strip_item = QGraphicsPixmapItem()
             self.strip_item.setZValue(-10)
-            self.strip_plot.addItem(self.strip_item)
+            self.strip_plot.addItem(self.strip_item, ignoreBounds=True)
         count = len(density)
         image = QImage(count, 1, QImage.Format_ARGB32)
         base = QColor(C['strip'])
@@ -510,10 +562,12 @@ class CurveView(QWidget):
             self._frame_item.setVisible(False)
             self.curve.setBrush(pg.mkBrush(_qc(C['curve'], C['curve_fill_alpha'])))
             return
+        self._frame_item.setPixmap(pixmap)
         self._frame_item.setVisible(True)
         self._frame_item.setOpacity(0.78)
         # 画面在底下时，把曲线下的填充调淡，否则整块被蓝色糊住
         self.curve.setBrush(pg.mkBrush(_qc(C['curve'], C['curve_fill_alpha'] * 0.45)))
+        self._rebuild_ui_box_items()
         self._place_frame()
 
     def _place_frame(self) -> None:
@@ -529,7 +583,9 @@ class CurveView(QWidget):
         item = self.fps_plot.getPlotItem()
         view = item.vb
         (x0, x1), (y0, y1) = view.viewRange()
-        # 量程退化 / 被外部改爆时直接放弃本次贴合（否则缩放因子会溢出）
+        # 量程退化 / 非有限值时直接放弃本次贴合（否则缩放因子会溢出）
+        if not all(math.isfinite(v) for v in (x0, x1, y0, y1)):
+            return
         if not (x1 - x0 > 1e-9 and y1 - y0 > 1e-9):
             return
         if (x1 - x0) > 1e7 or (y1 - y0) > 1e7:
@@ -559,14 +615,14 @@ class CurveView(QWidget):
         span_x = draw_w * scale_x
         span_y = draw_h * scale_y
 
-        self._frame_item.setPixmap(pix)
+        if self._frame_item.pixmap().cacheKey() != pix.cacheKey():
+            self._frame_item.setPixmap(pix)
         sx = span_x / src_w
         sy = span_y / src_h
         # 位图局部 y 轴朝下、数据 y 轴朝上：sy 取负，原点落在画面**上边缘**
         self._frame_item.setTransform(QTransform().scale(sx, -sy))
         self._frame_item.setPos(x0 + ((x1 - x0) - span_x) / 2.0,
                                 y0 + ((y1 - y0) + span_y) / 2.0)
-        self._rebuild_ui_box_items()
 
     def set_ui_box_mode(self, enabled: bool) -> None:
         """开启/关闭预览图手选 UI 保护框模式。"""
@@ -690,7 +746,7 @@ class CurveView(QWidget):
             for idx, ov in enumerate(self._overrides):
                 t0 = max(0.0, ov.start_frame / eff_fps)
                 t1 = min(self._span, ov.end_frame / eff_fps) if self._span > 0 else (ov.end_frame / eff_fps)
-                color_hex, alpha = _override_style(ov.mode)
+                color_hex, alpha = _override_style(ov)
                 is_sel = (idx == self._selected_override)
                 fill_alpha = min(220, alpha + (34 if is_sel else 0))
                 border_w = 2.2 if is_sel else 1.2

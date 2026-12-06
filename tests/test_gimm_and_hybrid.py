@@ -1,4 +1,4 @@
-"""GIMM-VFI-R-P 与混合路由（配置、资产适配器、引擎缓存、渲染计划、耗时预估、领域路由、GUI）测试。"""
+"""GIMM-VFI-R-P 与逐区间多模型覆写（配置、引擎缓存、渲染计划、耗时预估、调度表、GUI）测试。"""
 
 from __future__ import annotations
 
@@ -7,54 +7,44 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from engine.interp import load_schedule
 from tensorrife import config, media, schedule_build
-from tensorrife.adapters import engines, gimm
+from tensorrife.adapters import engines, gimm, rife
 from tensorrife.application import estimate, render
-from tensorrife.domain.gap import make_gaps
-from tensorrife.domain.hybrid_route import (
-    ENGINE_AUTO_VERIFY,
-    ENGINE_GIMM,
-    ENGINE_RIFE_CONFIRMED,
-    plan_hybrid_routes,
-)
 from tensorrife.domain.media_types import MediaInfo
+from tensorrife.domain.rate_cap import RateOverride, resolve_keep_models
 
 
-class GimmConfigAndAdapterTest(unittest.TestCase):
-    def test_config_sanitizes_hybrid_and_gimm_keys(self) -> None:
-        c = config.sanitize({
+class GimmAndMultiModelConfigTest(unittest.TestCase):
+    def test_config_sanitizes_models_and_retires_legacy_hybrid_and_repair(self) -> None:
+        c = config.sanitize({'model': 'gimm_quality', 'rhythm_mode': 'fps_cap'})
+        self.assertEqual(c['model'], 'gimm_quality')
+        self.assertEqual(c['rhythm_mode'], 'fps_cap')
+
+        # 旧版 hybrid / repair_fake60 配置自动优雅回退到推荐默认值
+        legacy = config.sanitize({
             'model': 'hybrid',
+            'rhythm_mode': 'repair_fake60',
             'hybrid_rife_model': '4.26_heavy',
-            'hybrid_gimm_profile': 'quality',
-            'hybrid_flow_thr': 0.045,
+            'forensics_on': True,
         })
-        self.assertEqual(c['model'], 'hybrid')
-        self.assertEqual(c['hybrid_rife_model'], '4.26_heavy')
-        self.assertEqual(c['hybrid_gimm_profile'], 'quality')
-        self.assertAlmostEqual(c['hybrid_flow_thr'], 0.045, places=4)
+        self.assertEqual(legacy['model'], '4.22_lite')
+        self.assertEqual(legacy['rhythm_mode'], 'standard')
+        self.assertNotIn('hybrid_rife_model', legacy)
+        self.assertNotIn('forensics_on', legacy)
 
-        bad = config.sanitize({
-            'model': 'gimm_fast',
-            'hybrid_rife_model': 'gimm_fast',   # 不能把 gimm 填作主力 RIFE
-            'hybrid_gimm_profile': 'ultra',
-            'hybrid_flow_thr': 5.0,
-        })
-        self.assertEqual(bad['model'], 'gimm_fast')
-        self.assertEqual(bad['hybrid_rife_model'], '4.22_lite')
-        self.assertEqual(bad['hybrid_gimm_profile'], 'fast')
-        self.assertAlmostEqual(bad['hybrid_flow_thr'], 0.20, places=4)
-
-        self.assertEqual(config.model_modulo('hybrid', '4.26_heavy'), 64)
-        self.assertEqual(config.model_modulo('hybrid', '4.22_lite'), 32)
-        self.assertEqual(config.model_modulo('gimm_quality'), 32)
+        # 多模型统一对齐步长取最大值（4.22_lite=32 与 4.26_heavy=64 混用 → 64）
+        self.assertEqual(config.model_modulo('4.22_lite'), 32)
+        self.assertEqual(config.model_modulo('4.22_lite', ('4.26_heavy',)), 64)
+        self.assertEqual(config.model_modulo('gimm_quality', ('4.17_lite',)), 32)
 
     def test_low_res_quality_clamps_to_fast(self) -> None:
         self.assertEqual(gimm.effective_profile('quality', 640, 360), 'fast')
-        self.assertEqual(gimm.effective_profile('quality', 960, 540), 'quality')  # padded 960x544
+        self.assertEqual(gimm.effective_profile('quality', 960, 540), 'quality')
         self.assertEqual(gimm.effective_profile('quality', 1920, 1080), 'quality')
         self.assertEqual(gimm.effective_profile('fast', 3840, 2160), 'fast')
 
-    def test_engines_cache_check_for_gimm_and_hybrid(self) -> None:
+    def test_engines_cache_check_for_gimm_and_multi_model_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             self.assertFalse(engines.has_engine('gimm_fast', 1920, 1080, False, d))
@@ -65,23 +55,30 @@ class GimmConfigAndAdapterTest(unittest.TestCase):
             self.assertEqual(pred_g.seconds, 0.0)
             self.assertTrue(pred_g.confident)
 
-            # hybrid 还需要主力 RIFE 引擎
+            # 全局 4.22_lite + 区间 gimm_fast：必须同时存在 RIFE 与 GIMM 全动态引擎组
             self.assertFalse(engines.has_engine(
-                'hybrid', 1920, 1080, False, d,
-                hybrid_rife='4.22_lite', hybrid_gimm='fast'))
-            (d / 'rife_4.22_lite_1920x1088.engine').write_bytes(b'x' * 2048)
+                '4.22_lite', 1920, 1080, True, d, extra_models=('gimm_fast',)))
+            for name in rife.engine_names('4.22_lite').values():
+                (d / name).write_bytes(b'x' * 2048)
             self.assertTrue(engines.has_engine(
-                'hybrid', 1920, 1080, False, d,
-                hybrid_rife='4.22_lite', hybrid_gimm='fast'))
+                '4.22_lite', 1920, 1080, True, d, extra_models=('gimm_fast',)))
+
+            # 2560x1440 下 4.22_lite + 4.26_heavy 混用：两者均为全动态拆分引擎组
+            self.assertFalse(engines.has_engine(
+                '4.22_lite', 2560, 1440, True, d, extra_models=('4.26_heavy',)))
+            for name in rife.engine_names('4.26_heavy').values():
+                (d / name).write_bytes(b'x' * 2048)
+            self.assertTrue(engines.has_engine(
+                '4.22_lite', 2560, 1440, True, d, extra_models=('4.26_heavy',)))
 
 
-class GimmRenderPlanAndEstimateTest(unittest.TestCase):
+class MultiModelRenderPlanAndEstimateTest(unittest.TestCase):
     def _opts(self, **kw) -> render.RenderOptions:
         base = dict(
             mode='auto',
             source=Path('D:/v/in.mp4'),
             output=Path('D:/v/out.mp4'),
-            model='hybrid',
+            model='4.22_lite',
             cq=25,
             dup_thr=0.5,
             scene_thr=20.0,
@@ -92,119 +89,98 @@ class GimmRenderPlanAndEstimateTest(unittest.TestCase):
         base.update(kw)
         return render.RenderOptions(**base)
 
-    def test_hybrid_plan_emits_backbone_and_profile_args(self) -> None:
-        plan = render.plan_render(self._opts(
-            model='hybrid', hybrid_rife_model='4.17_lite',
-            hybrid_gimm_profile='quality', hybrid_flow_thr=0.04,
-            dynamic_engine=True,
-        ))
-        self.assertIsNone(plan.error)
-        self.assertIn('--hybrid-rife', plan.args)
-        self.assertEqual(plan.args[plan.args.index('--hybrid-rife') + 1], '4.17_lite')
-        self.assertEqual(plan.args[plan.args.index('--hybrid-gimm') + 1], 'quality')
-        self.assertEqual(plan.args[plan.args.index('--hybrid-flow-thr') + 1], '0.04')
-        self.assertIn('--engine-mode', plan.args)
-
-    def test_gimm_missing_assets_rejected(self) -> None:
-        plan = render.plan_render(self._opts(
+    def test_gimm_missing_assets_rejected_for_global_and_region_override(self) -> None:
+        p1 = render.plan_render(self._opts(
             model='gimm_fast', gimm_available=False, gimm_reason='缺少 gimm_core_480x272.onnx'))
-        self.assertIsNotNone(plan.error)
-        self.assertEqual(plan.error.title, 'GIMM-VFI 不可用')
+        self.assertIsNotNone(p1.error)
+        self.assertEqual(p1.error.title, 'GIMM-VFI 不可用')
 
-    def test_gimm_only_rejects_drba_while_hybrid_warns_only(self) -> None:
+        p2 = render.plan_render(self._opts(
+            model='4.22_lite', has_overrides=True, override_models=('gimm_fast',),
+            gimm_available=False, gimm_reason='缺少 gimm_core_480x272.onnx'))
+        self.assertIsNotNone(p2.error)
+        self.assertEqual(p2.error.title, 'GIMM-VFI 不可用')
+
+    def test_gimm_only_rejects_drba_while_mixed_region_warns_only(self) -> None:
         p_gimm = render.plan_render(self._opts(
             model='gimm_fast', mode='classic', target_fps=120.0, drba=True, drba_strength=1.0))
         self.assertIsNotNone(p_gimm.error)
         self.assertEqual(p_gimm.error.title, '策略冲突')
 
-        p_hyb = render.plan_render(self._opts(
-            model='hybrid', mode='classic', target_fps=120.0, drba=True, drba_strength=1.0))
-        self.assertIsNone(p_hyb.error)
-        self.assertIn(render.HYBRID_DRBA_NOTE, p_hyb.notes)
+        p_mix = render.plan_render(self._opts(
+            model='4.22_lite', mode='classic', target_fps=120.0,
+            has_overrides=True, override_models=('gimm_fast',),
+            drba=True, drba_strength=1.0))
+        self.assertIsNone(p_mix.error)
+        self.assertIn(render.REGION_GIMM_DRBA_NOTE, p_mix.notes)
 
-    def test_gimm_omits_dynamic_rife_flag(self) -> None:
-        plan = render.plan_render(self._opts(model='gimm_fast', dynamic_engine=True))
-        self.assertIsNone(plan.error)
-        self.assertNotIn('--engine-mode', plan.args)
+    def test_gimm_only_omits_rife_scale_but_mixed_keeps_it(self) -> None:
+        p_gimm = render.plan_render(self._opts(model='gimm_fast', rife_scale='0.5'))
+        self.assertIsNone(p_gimm.error)
+        self.assertNotIn('--rife-scale', p_gimm.args)
 
-    def test_estimate_scales_gimm_and_hybrid(self) -> None:
-        stats = {'keep': 120, 'insert': 119}
+        p_mix = render.plan_render(self._opts(
+            model='gimm_fast', rife_scale='0.5',
+            has_overrides=True, override_models=('4.22_lite',)))
+        self.assertIsNone(p_mix.error)
+        self.assertIn('--rife-scale', p_mix.args)
+
+    def test_estimate_scales_single_and_weighted_multi_model(self) -> None:
+        stats = {'keep': 120, 'insert': 100}
         t_rife = estimate.estimate_seconds(stats, 3840, 2160, '4.22_lite', startup=0.0)
-        t_hyb = estimate.estimate_seconds(
-            stats, 3840, 2160, 'hybrid', startup=0.0,
-            hybrid_rife='4.22_lite', hybrid_gimm='fast', gimm_ratio=0.25)
+        t_mix = estimate.estimate_seconds(
+            stats, 3840, 2160, '4.22_lite', startup=0.0,
+            model_counts={'4.22_lite': 75, 'gimm_fast': 25})
         t_fast = estimate.estimate_seconds(stats, 3840, 2160, 'gimm_fast', startup=0.0)
         t_qual = estimate.estimate_seconds(stats, 3840, 2160, 'gimm_quality', startup=0.0)
-        self.assertLess(t_rife, t_hyb)
-        self.assertLess(t_hyb, t_fast)
+        self.assertLess(t_rife, t_mix)
+        self.assertLess(t_mix, t_fast)
         self.assertLess(t_fast, t_qual)
-        # 480p 下 Quality 自动按 Fast 估算
         t_low_q = estimate.estimate_seconds(stats, 640, 360, 'gimm_quality', startup=0.0)
         t_low_f = estimate.estimate_seconds(stats, 640, 360, 'gimm_fast', startup=0.0)
         self.assertAlmostEqual(t_low_q, t_low_f, places=4)
 
 
-class HybridDomainRouteTest(unittest.TestCase):
-    def test_hysteresis_respects_scene_cut_and_low_texture_verify(self) -> None:
-        # 10 个源帧 -> 9 个间隙；在间隙 4 处硬切转场
-        # 间隙 3 大位移（0.050 >= 0.036），应向左扩展到间隙 2，但不越过间隙 4 的转场！
-        # 间隙 6 低纹理（flow_valid=25），应标为 ENGINE_AUTO_VERIFY (0) 交给在线 DIS 复核
-        # 间隙 0/1/5/7/8 高纹理低位移（flow_valid=300, p98=0.005），标为 ENGINE_RIFE_CONFIRMED (2)
-        diffs = [3.0] * 9
-        diffs[4] = 45.0   # hard cut
-        flow_p98 = [0.005] * 9
-        flow_p98[3] = 0.050
-        flow_valid = [300] * 9
-        flow_valid[6] = 25
-        flow_res = [1.0] * 9
-        gaps = make_gaps(
-            diffs, scene_thr=20.0,
-            flow_res=flow_res, flow_valid=flow_valid, flow_p98=flow_p98,
-        )
-        keep = list(range(10))
-        rplan = plan_hybrid_routes(keep, gaps, flow_thr=0.036, pad_radius=1)
-        # keep[t+1] 对应间隙 t：
-        # 间隙 3 -> keep=4 命中 GIMM；迟滞向左到间隙 2 -> keep=3；向右遇转场间隙 4 停止（keep=5 不触发）
-        self.assertEqual(rplan.engine_by_keep[3], ENGINE_GIMM)
-        self.assertEqual(rplan.engine_by_keep[4], ENGINE_GIMM)
-        self.assertEqual(rplan.engine_by_keep[5], ENGINE_RIFE_CONFIRMED)  # cut
-        self.assertEqual(rplan.engine_by_keep[6], ENGINE_RIFE_CONFIRMED)  # post-cut normal
-        self.assertEqual(rplan.engine_by_keep[7], ENGINE_AUTO_VERIFY)     # low-texture verify
-        self.assertEqual(rplan.engine_by_keep[1], ENGINE_RIFE_CONFIRMED)
-        self.assertEqual(rplan.gimm_gaps, 2)
-        self.assertEqual(rplan.verify_gaps, 1)
+class RegionModelScheduleRoundtripTest(unittest.TestCase):
+    def test_inherit_mode_preserves_rhythm_and_emits_model_column(self) -> None:
+        diffs = [5.0, 0.05] * 10  # 20 gaps (21 frames), 30->60 cadence
+        base = schedule_build.build(diffs, fps=60.0, out_fps=60.0, dup_thr=0.5, adaptive=False)
+        ovs = [
+            RateOverride(4, 12, 'inherit', None, '4.26_heavy'),
+            RateOverride(14, 20, 'inherit', None, 'gimm_fast'),
+        ]
+        with_ov = schedule_build.build(
+            diffs, fps=60.0, out_fps=60.0, dup_thr=0.5, adaptive=False, overrides=ovs)
+        # inherit 模式绝不扰动原有去重节奏
+        self.assertEqual(base.keep, with_ov.keep)
+        self.assertEqual(base.insert, with_ov.insert)
+        self.assertEqual(base.hold_mask, with_ov.hold_mask)
 
-    def test_schedule_csv_5col_roundtrip_with_engine_loader(self) -> None:
-        n = 12
-        diffs = [4.0] * n
-        flow_p98 = [0.004] * n
-        flow_p98[5] = 0.060
-        sched = schedule_build.build(
-            diffs, fps=30.0, out_fps=60.0, dup_thr=0.5, scene_thr=20.0,
-            adaptive=False,
-            flow_res=[1.0] * n, cam_mag=[0.1] * n, cam_jerk=[0.0] * n,
-            flow_valid=[260] * n, flow_p98=flow_p98,
-            hybrid_flow_thr=0.036,
-        )
-        self.assertEqual(sched.hybrid_gimm_gaps, 3)   # gap 4, 5, 6 (±1 hysteresis)
+        # 写出 5 列 Model CSV 并由引擎 load_schedule 原样读回
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / 'sched.csv'
-            sched.write_csv(csv_path)
-            text = csv_path.read_text(encoding='utf-8')
-            self.assertTrue(text.splitlines()[0].endswith(',Engine'))
-            # 直接校验 engine.interp.load_schedule 兼容 5 列与 4 列
-            import csv as csv_mod
-            with csv_path.open(encoding='utf-8') as f:
-                rows = list(csv_mod.DictReader(f))
-            by_k = {int(r['KeepIndex']): int(r['Engine']) for r in rows}
-            self.assertEqual(by_k[5], ENGINE_GIMM)
-            self.assertEqual(by_k[6], ENGINE_GIMM)
-            self.assertEqual(by_k[7], ENGINE_GIMM)
-            self.assertEqual(by_k[1], ENGINE_RIFE_CONFIRMED)
+            with_ov.write_csv(csv_path)
+            header = csv_path.read_text(encoding='utf-8').splitlines()[0]
+            self.assertEqual(header, 'KeepIndex,InsertAfter,Chroma,Static,Model')
+            keep, insert_before, total, _fi, _st, model_route = load_schedule(csv_path)
+            self.assertEqual(keep, set(with_ov.keep))
+            self.assertEqual(total, with_ov.total_frames)
+            self.assertEqual(model_route, with_ov.model_route)
+            self.assertEqual(model_route.get(5), '4.26_heavy')
+            self.assertEqual(model_route.get(15), 'gimm_fast')
+            self.assertNotIn(1, model_route)
+
+    def test_static_keep_gaps_excluded_from_model_route(self) -> None:
+        keep = [0, 2, 10, 12]
+        ovs = [RateOverride(0, 12, 'inherit', None, 'gimm_fast')]
+        route = resolve_keep_models(keep, ovs, total_frames=13, static_keep={10})
+        self.assertEqual(route.get(2), 'gimm_fast')
+        self.assertNotIn(10, route)
+        self.assertEqual(route.get(12), 'gimm_fast')
 
 
-class HybridGuiControlsTest(unittest.TestCase):
-    def test_hybrid_model_subsettings_toggle_and_persist(self) -> None:
+class RegionModelGuiControlsTest(unittest.TestCase):
+    def test_region_model_dropdown_persists_and_updates_schedule(self) -> None:
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtWidgets import QApplication
         from tensorrife.ui.main_window import MainWindow
@@ -220,35 +196,106 @@ class HybridGuiControlsTest(unittest.TestCase):
             config.ANALYSIS_CACHE_DIR = root / 'cache'
             win = MainWindow()
             try:
-                # 切到混合路由 -> 显示主力 RIFE 与兜底 GIMM 档位设置
-                idx_hyb = win.model.findData('hybrid')
-                self.assertGreaterEqual(idx_hyb, 0)
-                win.model.setCurrentIndex(idx_hyb)
-                self.assertFalse(win.hybrid_box.isHidden())
-                self.assertTrue(win.dyn_check.isEnabled())
+                # 确认全局模型列表已去除 hybrid，保留 GIMM 与 RIFE
+                self.assertEqual(win.model.findData('hybrid'), -1)
+                self.assertGreaterEqual(win.model.findData('gimm_fast'), 0)
+                self.assertGreaterEqual(win.model.findData('4.22_lite'), 0)
 
-                # 调整默认混合 RIFE 主力与 GIMM 档位，写回 cfg
-                win.hybrid_rife_combo.setCurrentIndex(
-                    win.hybrid_rife_combo.findData('4.17_lite'))
-                win.hybrid_gimm_combo.setCurrentIndex(
-                    win.hybrid_gimm_combo.findData('quality'))
-                self.assertEqual(win.cfg['hybrid_rife_model'], '4.17_lite')
-                self.assertEqual(win.cfg['hybrid_gimm_profile'], 'quality')
-
-                # 切到全量 GIMM Fast -> 隐藏混合子设置并置灰跨分辨率 RIFE 复选框
+                # 切到全量 GIMM Fast -> 置灰 RIFE 光流缩放下拉
                 win.model.setCurrentIndex(win.model.findData('gimm_fast'))
-                self.assertTrue(win.hybrid_box.isHidden())
-                self.assertFalse(win.dyn_check.isEnabled())
-
-                # 切回标准 RIFE -> 恢复 dyn_check
+                self.assertFalse(win.rife_scale_combo.isEnabled())
                 win.model.setCurrentIndex(win.model.findData('4.22_lite'))
-                self.assertTrue(win.hybrid_box.isHidden())
-                self.assertTrue(win.dyn_check.isEnabled())
+                self.assertTrue(win.rife_scale_combo.isEnabled())
 
-                # 折叠抽屉的混合阈值恢复默认
-                win.hybrid_flow_spin.setValue(5.0)
-                win._reset_adv_detect()
-                self.assertAlmostEqual(win.hybrid_flow_spin.value(), 3.6, places=1)
+                # 载入分析并创建区间，单独把区间模型设为 4.26_heavy
+                video = root / 'clip.mp4'
+                video.write_bytes(b'clip-data')
+                win.info = MediaInfo(
+                    path=video, width=1920, height=1080,
+                    fps=60.0, frames=61, duration=61 / 60.0, codec='hevc', bit_depth=8)
+                win.analysis = media.Analysis(
+                    diffs=[4.0, 0.05] * 30, fps=60.0, total_frames=61, chroma=[0.1] * 60)
+                win._mode_changed('auto')
+                win._build_schedule()
+                win._render_analysis()
+
+                win._on_region_created(0.2, 0.6)  # frames 12..36
+                self.assertEqual(len(win._overrides), 1)
+                self.assertEqual(win._overrides[0].mode, 'inherit')
+                self.assertIsNone(win._overrides[0].model)
+
+                idx_heavy = win.ov_model.findData('4.26_heavy')
+                self.assertGreaterEqual(idx_heavy, 0)
+                win.ov_model.setCurrentIndex(idx_heavy)
+                self.assertEqual(win._overrides[0].model, '4.26_heavy')
+                self.assertIn('4.26_heavy', win._sched.model_route.values())
+                self.assertIn('4.26h', win.ov_combo.itemText(0))
+                # 纯 RIFE（全局+区间）时隐藏 GIMM 动态流场提示
+                self.assertTrue(win.gimm_work_hint.isHidden())
+
+                # 区间切到 gimm_quality → 显示区间 GIMM 动态流场尺寸（1920x1088 对齐下按 64 等比）
+                win.ov_model.setCurrentIndex(win.ov_model.findData('gimm_quality'))
+                self.assertFalse(win.gimm_work_hint.isHidden())
+                wq, hq = gimm.compute_work_dims(1920, 1088, 'quality')
+                self.assertIn(f'{wq}×{hq}', win.gimm_work_hint.text())
+                self.assertIn('区间 GIMM 动态流场', win.gimm_work_hint.text())
+            finally:
+                win.close()
+                config.CONFIG_PATH = orig_cfg
+                config.OUTPUT_DIR = orig_out
+                config.ANALYSIS_CACHE_DIR = orig_cache
+                app.processEvents()
+
+    def test_dynamic_gimm_gui_labels_for_portrait_ultrawide_and_lowres(self) -> None:
+        """横屏 / 9:16 竖屏 / 21:9 超宽 / 低分辨率降档时，GUI 实时显示与引擎一致的动态流场尺寸。"""
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from tensorrife.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cfg, orig_out, orig_cache = (
+                config.CONFIG_PATH, config.OUTPUT_DIR, config.ANALYSIS_CACHE_DIR)
+            config.CONFIG_PATH = root / 'config.json'
+            config.OUTPUT_DIR = root / 'out'
+            config.OUTPUT_DIR.mkdir()
+            config.ANALYSIS_CACHE_DIR = root / 'cache'
+            win = MainWindow()
+            try:
+                win.model.setCurrentIndex(win.model.findData('gimm_quality'))
+                # 未导入视频时展示通用动态说明
+                self.assertFalse(win.gimm_work_hint.isHidden())
+                self.assertIn('导入视频后', win.gimm_work_hint.text())
+
+                cases = [
+                    ('portrait.mp4', 1080, 1920, False),
+                    ('ultrawide.mp4', 2560, 1080, False),
+                    ('lowres.mp4', 640, 360, True),
+                ]
+                for fname, w, h, expect_clamp in cases:
+                    with self.subTest(video=fname, size=(w, h)):
+                        p = root / fname
+                        p.write_bytes(b'stub')
+                        win.info = MediaInfo(
+                            path=p, width=w, height=h, fps=60.0, frames=60,
+                            duration=1.0, codec='hevc', bit_depth=8)
+                        win._refresh_model_controls()
+                        pw = (w + 31) // 32 * 32
+                        ph = (h + 31) // 32 * 32
+                        wf, hf = gimm.compute_work_dims(pw, ph, 'fast')
+                        eff_q = gimm.effective_profile('quality', pw, ph)
+                        wq, hq = gimm.compute_work_dims(pw, ph, eff_q)
+                        self.assertIn(f'{wf}×{hf}', win.model.itemText(win.model.findData('gimm_fast')))
+                        self.assertIn(f'{wq}×{hq}', win.model.itemText(win.model.findData('gimm_quality')))
+                        self.assertIn(f'{wf}×{hf}', win.ov_model.itemText(win.ov_model.findData('gimm_fast')))
+                        self.assertIn(f'{wq}×{hq}', win.ov_model.itemText(win.ov_model.findData('gimm_quality')))
+                        self.assertIn(f'{wq}×{hq}', win.gimm_work_hint.text())
+                        if expect_clamp:
+                            self.assertIn('自动按 Fast', win.gimm_work_hint.text())
+                            self.assertIn('降档Fast', win.model.itemText(win.model.findData('gimm_quality')))
+                        else:
+                            self.assertIn('等比无拉伸', win.gimm_work_hint.text())
             finally:
                 win.close()
                 config.CONFIG_PATH = orig_cfg

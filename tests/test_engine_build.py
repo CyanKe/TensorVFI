@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tensorrife.adapters import engines
+from tensorrife.adapters import engines, rife
 
 STATIC_LOG = """\
 [11/23/2026-09:00:00] [I] === Model Options ===
@@ -69,48 +69,29 @@ class PredictTest(unittest.TestCase):
         found = engines.records(self.dir)
         self.assertEqual(len(found), 2)
 
-    def test_wall_time_file_wins_over_log(self) -> None:
-        """同时存在 *.build.time 与 *.build.log 时，用实际耗时。"""
-        import json
-        (self.dir / 'rife_4.22_lite_1920x1088.engine.build.time').write_text(
-            json.dumps({'model': '4.22_lite', 'width': 1920, 'height': 1088,
-                        'dynamic': False, 'wall_seconds': 54.3}), encoding='utf-8')
-        pred = engines.predict('4.22_lite', 1920, 1088, directory=self.dir)
-        self.assertTrue(pred.confident)
-        self.assertAlmostEqual(pred.seconds, 54.3)
-        self.assertIn('实际耗时', pred.detail)
-
-    def test_log_only_marks_self_reported(self) -> None:
-        pred = engines.predict('4.22_lite', 1920, 1088, directory=self.dir)
-        self.assertIn('trtexec 自报', pred.detail)
-
-    def test_engine_present_means_zero(self) -> None:
-        (self.dir / 'rife_4.22_lite_1920x1088.engine').write_bytes(b'x' * 4096)
+    def test_split_rife_engines_present_means_zero(self) -> None:
+        for name in rife.engine_names('4.22_lite').values():
+            (self.dir / name).write_bytes(b'x' * 4096)
         pred = engines.predict('4.22_lite', 1920, 1088, directory=self.dir)
         self.assertTrue(pred.confident)
         self.assertEqual(pred.seconds, 0.0)
+        # 跨分辨率复用：换到 4K 与竖屏同样命中缓存
+        self.assertTrue(engines.has_engine('4.22_lite', 3840, 2160, directory=self.dir))
+        self.assertTrue(engines.has_engine('4.22_lite', 1080, 1920, directory=self.dir))
 
-    def test_exact_shape_uses_measured_value(self) -> None:
+    def test_partial_split_engines_reports_missing_subengines(self) -> None:
+        (self.dir / 'rife_4.22_lite_enc_dyn_fp16.engine').write_bytes(b'x' * 4096)
         pred = engines.predict('4.22_lite', 1920, 1088, directory=self.dir)
-        self.assertTrue(pred.confident)
-        self.assertAlmostEqual(pred.seconds, 31.25)
-
-    def test_unknown_shape_gives_no_number(self) -> None:
-        """没有同形状实测就不给数（不内插、不外推）。"""
-        pred = engines.predict('4.22_lite', 2560, 1440, directory=self.dir)
         self.assertIsNone(pred.seconds)
         self.assertFalse(pred.confident)
-        self.assertIn('耗时未知', pred.detail)
-
-    def test_history_is_listed_as_fact_only(self) -> None:
-        pred = engines.predict('4.22_lite', 2560, 1440, directory=self.dir)
-        self.assertIn('历史实测', pred.detail)
-        self.assertIn('不做外推', pred.detail)
+        self.assertIn('rife_4.22_lite_b0_dyn_fp16.engine', pred.detail)
+        self.assertNotIn('rife_4.22_lite_enc_dyn_fp16.engine', pred.detail)
 
     def test_unknown_model_gives_no_number(self) -> None:
         pred = engines.predict('9.99_unknown', 1280, 720, directory=self.dir)
         self.assertIsNone(pred.seconds)
-        self.assertIn('还没有任何构建记录', pred.detail)
+        self.assertFalse(pred.confident)
+        self.assertIn('未知模型', pred.detail)
 
     def test_empty_dir_gives_no_number(self) -> None:
         empty = self.dir / 'empty'

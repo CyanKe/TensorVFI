@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..adapters import rife as rife_adapter
 from ..domain.ui_mask import UiBox, format_ui_boxes_arg
 
 __all__ = ['RenderOptions', 'RenderPlan', 'PlanError', 'plan_render',
@@ -36,17 +37,15 @@ TARGET_BELOW_SOURCE = ('目标 {target:g}fps 低于源 {source:g}fps。'
 
 DRBA_CONFLICT = ('提示：当前是去重模式，被删掉的重复帧会用插值帧填回原槽位，'
                  'DRBA 无法恢复原来的保持节奏。要保一拍二/一拍三请切到「倍率」。')
-RHYTHM_CONFLICT = '「源帧率上限 / 伪60修复」与「DRBA」不能同时开启，请在节奏策略中单选。'
+RHYTHM_CONFLICT = '「源帧率上限」与「DRBA」不能同时开启，请在节奏策略中单选。'
 GIMM_DRBA_CONFLICT = ('全量 GIMM-VFI-R-P 使用全局标量时刻，不支持 DRBA 逐像素节奏保护。'
-                      '请切回 RIFE / 混合路由，或关闭 DRBA。')
-HYBRID_DRBA_NOTE = ('提示：混合路由下 DRBA 仅作用于 RIFE 常规帧，'
-                    '触发 GIMM-VFI-R-P 兜底的大位移帧使用标量插值时刻。')
-CAP_REQUIRES_ANALYSIS = ('已启用「源帧率上限」、「伪60修复」或曲线手动区间，'
+                      '请切回 RIFE，或关闭 DRBA。')
+REGION_GIMM_DRBA_NOTE = ('提示：DRBA 仅作用于 RIFE 区间，'
+                         '手动指定为 GIMM-VFI-R-P 的区间使用标量插值时刻。')
+CAP_REQUIRES_ANALYSIS = ('已启用「源帧率上限」或曲线手动区间，'
                          '必须先点击「分析画面」生成调度表才能生效。')
-CAP_CLASSIC_NOTE = ('提示：当前是「倍率」模式，不会抽帧，「源帧率上限 / 伪60修复」和曲线手动区间不会生效。'
-                    '要按上限去重或修复伪 60fps 请切到「自动调度」或「目标帧率」。')
-REPAIR_PURE_RIFE_NOTE = ('提示：当前处于「伪60修复」模式但模型为纯 RIFE，'
-                         '遇到大位移烂帧可能再次补坏，建议改选「混合路由」或「GIMM-VFI-R-P」。')
+CAP_CLASSIC_NOTE = ('提示：当前是「倍率」模式，不会抽帧，「源帧率上限」和区间节奏规则不会生效'
+                    '（但已指定的区间补帧模型仍可随调度表生效）。')
 
 
 @dataclass(frozen=True)
@@ -64,16 +63,14 @@ class RenderOptions:
     source_fps: float = 60.0
     multiplier: int = 2
     target_fps: float | None = None        # None 表示"这个模式不需要"
-    dynamic_engine: bool = False
+    dynamic_engine: bool = True            # 兼容保留字段（RIFE/GIMM 现均默认全动态复用）
+    rife_scale: str = 'auto'               # RIFE 光流缩放倍率：'auto' 或 0.25~1.0
     skip_static: float = 0.0               # <=0 表示关闭
     drba: bool = False
     drba_strength: float = 1.0
     fps_cap_enabled: bool = False          # 「源帧率上限」模式（与 DRBA 互斥）
-    repair_fake60_enabled: bool = False    # 「伪60修复」模式（与 DRBA 互斥）
     has_overrides: bool = False            # 时间线曲线存在手动区间覆写
-    hybrid_rife_model: str = '4.22_lite'   # 混合路由默认主力 RIFE 模型
-    hybrid_gimm_profile: str = 'fast'      # 混合路由默认 GIMM 档位（fast / quality）
-    hybrid_flow_thr: float = 0.036         # 混合路由大位移阈值（占短边比例）
+    override_models: tuple[str, ...] = ()  # 手动区间额外指定的补帧模型集合
     gimm_available: bool = True            # GIMM 资产是否齐全（由 adapters/gimm 判定）
     gimm_reason: str = ''                  # GIMM 不可用时的原因
     schedule: Path | None = None           # 可复用的调度表（已确认存在）
@@ -123,30 +120,25 @@ def plan_render(opts: RenderOptions) -> RenderPlan:
     if opts.mode not in MODES:
         return RenderPlan(error=PlanError('模式未知', f'不认识的模式：{opts.mode}'))
 
-    if opts.drba and opts.drba_strength > 0 and (opts.fps_cap_enabled or opts.repair_fake60_enabled):
+    if opts.drba and opts.drba_strength > 0 and opts.fps_cap_enabled:
         return RenderPlan(error=PlanError('策略冲突', RHYTHM_CONFLICT))
 
     is_gimm = opts.model in ('gimm_fast', 'gimm_quality')
-    is_hybrid = (opts.model == 'hybrid')
-    if (is_gimm or is_hybrid) and not opts.gimm_available:
+    has_region_gimm = any(m in ('gimm_fast', 'gimm_quality') for m in opts.override_models)
+    has_region_rife = any(m not in ('gimm_fast', 'gimm_quality') for m in opts.override_models)
+    if (is_gimm or has_region_gimm) and not opts.gimm_available:
         return RenderPlan(error=PlanError(
             'GIMM-VFI 不可用',
             opts.gimm_reason or 'GIMM-VFI-R-P 引擎或 ONNX 资产缺失'))
-    if is_gimm and opts.drba and opts.drba_strength > 0:
+    if is_gimm and not has_region_rife and opts.drba and opts.drba_strength > 0:
         return RenderPlan(error=PlanError('策略冲突', GIMM_DRBA_CONFLICT))
 
     args = ['--input', str(opts.source), '--output', str(opts.output),
             '--model', opts.model, '--match-source',
             '--encoder', str(opts.encoder or 'hevc_nvenc'),
             '--cq', str(opts.cq), '--progress']
-    if is_hybrid:
-        args += [
-            '--hybrid-rife', str(opts.hybrid_rife_model or '4.22_lite'),
-            '--hybrid-gimm', str(opts.hybrid_gimm_profile or 'fast'),
-            '--hybrid-flow-thr', f'{float(opts.hybrid_flow_thr):g}',
-        ]
-    if opts.dynamic_engine and not is_gimm:
-        args += ['--engine-mode', 'dynamic']
+    if not is_gimm or has_region_rife:
+        args += ['--rife-scale', rife_adapter.normalize_rife_scale(opts.rife_scale)]
 
     plan = RenderPlan(args=args)
     reuse = _reusable(opts)
@@ -192,14 +184,16 @@ def plan_render(opts: RenderOptions) -> RenderPlan:
             f'使用已有的调度表：{opts.csv_target.name}' if opts.csv_exists
             else f'未找到现成调度表，已按当前规则生成：{opts.csv_target.name}')
 
-    if opts.fps_cap_enabled or opts.repair_fake60_enabled or opts.has_overrides:
+    if opts.fps_cap_enabled or opts.has_overrides:
         if opts.mode == 'classic':
-            plan.notes.append(CAP_CLASSIC_NOTE)
+            if opts.fps_cap_enabled or (opts.has_overrides and not opts.override_models):
+                plan.notes.append(CAP_CLASSIC_NOTE)
+            elif opts.override_models and not plan.used_schedule:
+                return RenderPlan(args=args, error=PlanError(
+                    '需要先分析画面', CAP_REQUIRES_ANALYSIS))
         elif not plan.used_schedule:
             return RenderPlan(args=args, error=PlanError(
                 '需要先分析画面', CAP_REQUIRES_ANALYSIS))
-    if opts.repair_fake60_enabled and not (is_hybrid or is_gimm):
-        plan.notes.append(REPAIR_PURE_RIFE_NOTE)
 
     if opts.skip_static and opts.skip_static > 0:
         args += ['--skip-static', f'{opts.skip_static:g}']
@@ -227,7 +221,7 @@ def plan_render(opts: RenderOptions) -> RenderPlan:
             flow_engine=opts.drba_flow_engine)
         if opts.mode != 'classic':
             plan.notes.append(DRBA_CONFLICT)
-        if is_hybrid:
-            plan.notes.append(HYBRID_DRBA_NOTE)
+        if has_region_gimm or (is_gimm and has_region_rife):
+            plan.notes.append(REGION_GIMM_DRBA_NOTE)
 
     return plan

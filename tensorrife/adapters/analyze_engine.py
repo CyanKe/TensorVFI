@@ -15,10 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..domain.forensics import ForensicsData
-
-__all__ = ['CSV_HEADER', 'FORENSICS_HEADER', 'EngineDiffs', 'command',
-           'read_analysis', 'read_forensics', 'read_diffs', 'analyze']
+__all__ = ['CSV_HEADER', 'EngineDiffs', 'command',
+           'read_analysis', 'read_diffs', 'analyze']
 
 # GUI 用 pythonw 启动、没有控制台；子进程若不强加此标志就会新开一个控制台窗口（闪一下）
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
@@ -28,7 +26,6 @@ CSV_HEADER_V2_11 = ('Index,Y,Chroma,BoxY,PeakTile,SignedY,AnchorPeak,'
                     'FlowRes,CamMag,CamJerk,FlowValid')
 CSV_HEADER = ('Index,Y,Chroma,BoxY,PeakTile,SignedY,AnchorPeak,'
               'FlowRes,CamMag,CamJerk,FlowValid,FlowP98')
-FORENSICS_HEADER = 'Frame,S1,S2,S3,S4,MotFrac'
 
 
 @dataclass
@@ -50,7 +47,6 @@ class EngineDiffs:
 
 
 def command(python: str, source: str | Path, csv_path: str | Path, *,
-            forensics_csv: str | Path | None = None,
             max_frames: int | None = None,
             project_root: str | Path | None = None) -> list[str]:
     """给 GUI（QProcess）用的命令行。
@@ -60,44 +56,9 @@ def command(python: str, source: str | Path, csv_path: str | Path, *,
     """
     args = ['engine/interp.py', '--input', str(source),
             '--analyze-only', '--dump-diffs', str(csv_path), '--progress']
-    if forensics_csv is not None:
-        args += ['--dump-forensics', str(forensics_csv)]
     if max_frames:
         args += ['--max-frames', str(max_frames)]
     return [python] + args
-
-
-def read_forensics(csv_path: str | Path) -> ForensicsData | None:
-    """读取引擎同趟写出的 6 列逐帧伪 60fps 鉴伪 CSV（Frame,S1,S2,S3,S4,MotFrac）。"""
-    path = Path(csv_path)
-    if not path.is_file():
-        return None
-    try:
-        lines = path.read_text(encoding='utf-8').splitlines()
-    except OSError:
-        return None
-    if len(lines) < 7:
-        return None
-    s1: list[float] = []
-    s2: list[float] = []
-    s3: list[float] = []
-    s4: list[float] = []
-    mot: list[float] = []
-    for line in lines[1:]:
-        parts = line.split(',')
-        if len(parts) < 6:
-            continue
-        try:
-            s1.append(float(parts[1]))
-            s2.append(float(parts[2]))
-            s3.append(float(parts[3]))
-            s4.append(float(parts[4]))
-            mot.append(float(parts[5]))
-        except ValueError:
-            continue
-    data = ForensicsData(s1_sharp=s1, s2_part=s2, s3_ghost=s3,
-                         s4_linear_dip=s4, mot_frac=mot)
-    return data if data.valid() else None
 
 
 def read_analysis(csv_path: str | Path) -> EngineDiffs:

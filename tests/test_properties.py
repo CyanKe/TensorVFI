@@ -26,9 +26,7 @@ from tensorrife import config, media, schedule_build
 from tensorrife.adapters import analysis_store
 from tensorrife.application import render
 from tensorrife.domain import (
-    forensics,
     gap as gap_mod,
-    hybrid_route,
     rate_cap,
     timeline,
     ui_mask,
@@ -327,34 +325,24 @@ class ScheduleAndMaskInvariantsTest(unittest.TestCase):
             adaptive = rng.choice([True, False])
             fps = rng.choice([30.0, 59.94, 60.0])
             out_fps = fps * rng.choice([1.0, 1.5, 2.0])
-            mode_pick = rng.choice(['std', 'cap30', 'cap24', 'cap25', 'ov', 'repair_bad', 'repair_drop'])
+            mode_pick = rng.choice(['std', 'cap30', 'cap24', 'cap25', 'ov', 'ov_model'])
             fps_cap = {'cap30': 30.0, 'cap24': 24.0, 'cap25': 25.0}.get(mode_pick)
             if fps_cap is not None and fps_cap >= fps:
                 fps_cap = fps / 2.0
             ovs = []
-            if mode_pick in ('ov', 'repair_bad', 'repair_drop'):
+            if mode_pick in ('ov', 'ov_model'):
                 for _ in range(rng.randint(1, 3)):
                     s = rng.randint(0, n)
                     e = rng.randint(s + 1, n + 1)
-                    m = rng.choice(['native', 'static', 'auto', 'cap'])
-                    ovs.append(rate_cap.RateOverride(s, e, m, 24.0 if m == 'cap' else None))
-            repair_mode = {'repair_bad': 'bad_only', 'repair_drop': 'drop_parity'}.get(mode_pick)
-            fdata = None
-            if repair_mode:
-                nf = n + 1
-                fdata = forensics.ForensicsData(
-                    s1_sharp=[0.25 if (f % 2) else 0.0 for f in range(nf)],
-                    s2_part=[0.25 if (f % 2) else 0.0 for f in range(nf)],
-                    s3_ghost=[0.25 if (f % 2) else 0.0 for f in range(nf)],
-                    s4_linear_dip=[0.25 if (f % 2) else 0.0 for f in range(nf)],
-                    mot_frac=[0.2] * nf,
-                )
+                    m = rng.choice(['inherit', 'native', 'static', 'auto', 'cap'])
+                    mdl = rng.choice([None, '4.17_lite', '4.26_heavy', 'gimm_fast'])
+                    ovs.append(rate_cap.RateOverride(s, e, m, 24.0 if m == 'cap' else None, mdl))
             return (diffs, chroma, box, peak, signed, anchor, fres, cmag, cjerk, fval, fp98,
-                    adaptive, fps, out_fps, fps_cap, ovs, repair_mode, fdata)
+                    adaptive, fps, out_fps, fps_cap, ovs)
 
         def prop(sample) -> bool:
             (diffs, chroma, box, peak, signed, anchor, fres, cmag, cjerk, fval, fp98,
-             adaptive, fps, out_fps, fps_cap, ovs, repair_mode, fdata) = sample
+             adaptive, fps, out_fps, fps_cap, ovs) = sample
             n = len(diffs)
             nf = n + 1
             sched = schedule_build.build(
@@ -363,7 +351,6 @@ class ScheduleAndMaskInvariantsTest(unittest.TestCase):
                 signed_diffs=signed, anchor_peaks=anchor, flow_res=fres,
                 cam_mag=cmag, cam_jerk=cjerk, flow_valid=fval, flow_p98=fp98,
                 static_min_run=6, fps_cap=fps_cap, overrides=ovs,
-                forensics=fdata, repair_mode=repair_mode,
             )
             # 1. All masks match gap length
             for m in (sched.hold_mask, sched.static_mask, sched.protected_mask,
@@ -775,76 +762,75 @@ class AlgorithmicEquivalencePropertyTest(unittest.TestCase):
         _forall(self, trials=80, seed=1202, gen=gen_cap, prop=prop_cap, label='general-cap-bit-exact')
 
 
-class ForensicsHybridConfigUIPropertyTest(unittest.TestCase):
-    def test_p13_forensics_bpyramid_av1_and_cut_blocking(self) -> None:
-        # B-pyramid (spatial-only S1/S2 alternating, S3=S4=0) never triggers is_fake
-        def gen_bp(rng: random.Random):
-            n = rng.randint(60, 140)
-            amp = rng.uniform(0.05, 0.6)
-            return forensics.ForensicsData(
-                s1_sharp=[amp if (i % 2) else 0.0 for i in range(n)],
-                s2_part=[amp if (i % 2) else 0.0 for i in range(n)],
-                s3_ghost=[0.0] * n,
-                s4_linear_dip=[0.0] * n,
-                mot_frac=[0.2] * n,
-            )
-
-        def prop_bp(fd) -> bool:
-            rep = forensics.analyze_forensics(fd)
-            self.assertFalse(rep.is_fake)
-            self.assertFalse(rep.has_fake_frames)
-            return True
-
-        _forall(self, trials=30, seed=1301, gen=gen_bp, prop=prop_bp, label='forensics-bpyramid-no-fp')
-
-        # Cut ±2 frames ALWAYS blocked (s_fused == 0.0 and excluded from bad_frames)
-        n = 80
-        cuts = [i == 40 for i in range(n - 1)]
-        fd = forensics.ForensicsData([0.9] * n, [0.9] * n, [0.9] * n, [0.9] * n, [0.5] * n)
-        rep = forensics.analyze_forensics(fd, cut_mask=cuts)
-        for f in (0, 1, 39, 40, 41, 42, n - 2, n - 1):
-            self.assertEqual(rep.s_fused[f], 0.0)
-        bad_idxs = {f for f, _ in rep.bad_frames}
-        self.assertTrue(bad_idxs.isdisjoint({0, 1, 39, 40, 41, 42, n - 2, n - 1}))
-        scores = [sc for _, sc in rep.bad_frames]
-        self.assertEqual(scores, sorted(scores, reverse=True))
-
-    def test_p14_hybrid_route_conservation_and_ce11_static_barrier(self) -> None:
+class RegionModelConfigUIPropertyTest(unittest.TestCase):
+    def test_p13_inherit_model_overrides_never_disturb_rhythm(self) -> None:
         def gen(rng: random.Random):
-            n = rng.randint(10, 60)
-            gaps = []
-            for i in range(n):
-                is_cut = (rng.random() < 0.08)
-                fv = rng.choice([20, 80, 150, 220])
-                p98 = rng.uniform(0.0, 0.06) if rng.random() > 0.1 else -1.0
-                gaps.append(Gap(i, 40.0 if is_cut else 2.0, flow_res=rng.uniform(0.0, 15.0),
-                                flow_valid=fv, flow_p98=p98, cut=is_cut))
-            keep = [0] + sorted(rng.sample(range(1, n), rng.randint(1, n - 1))) + [n]
-            static_keep = {k for k in keep[1:] if rng.random() < 0.15}
-            pad_r = rng.choice([0, 1, 2, 3])
-            return keep, gaps, static_keep, pad_r
+            n = rng.randint(15, 70)
+            diffs = [rng.choice([0.04, 4.0, 35.0 if rng.random() < 0.08 else 4.0]) for _ in range(n)]
+            fps = rng.choice([30.0, 60.0])
+            fps_cap = rng.choice([None, fps / 2.0])
+            ovs = []
+            for _ in range(rng.randint(1, 5)):
+                s = rng.randint(0, n)
+                e = rng.randint(s + 1, n + 1)
+                mdl = rng.choice([None, '4.17_lite', '4.22_lite', '4.26_heavy', 'gimm_fast', 'gimm_quality'])
+                ovs.append(rate_cap.RateOverride(s, e, 'inherit', None, mdl))
+            return diffs, fps, fps_cap, ovs
 
         def prop(sample) -> bool:
-            keep, gaps, static_keep, pad_r = sample
-            plan = hybrid_route.plan_hybrid_routes(keep, gaps, static_keep=static_keep, pad_radius=pad_r)
-            self.assertEqual(
-                plan.gimm_gaps + plan.rife_confirmed_gaps + plan.verify_gaps,
-                plan.total_active_gaps,
-            )
-            for k, eng in plan.engine_by_keep.items():
-                self.assertIn(eng, (0, 1, 2))
-                if k in static_keep:
-                    self.assertEqual(eng, hybrid_route.ENGINE_RIFE_CONFIRMED)
+            diffs, fps, fps_cap, ovs = sample
+            base = schedule_build.build(diffs, fps=fps, out_fps=fps, dup_thr=0.5,
+                                        adaptive=True, fps_cap=fps_cap)
+            with_m = schedule_build.build(diffs, fps=fps, out_fps=fps, dup_thr=0.5,
+                                          adaptive=True, fps_cap=fps_cap, overrides=ovs)
+            self.assertEqual(base.keep, with_m.keep)
+            self.assertEqual(base.insert, with_m.insert)
+            self.assertEqual(base.hold_mask, with_m.hold_mask)
+            self.assertEqual(base.static_mask, with_m.static_mask)
+            for k, m in with_m.model_route.items():
+                self.assertIn(k, with_m.keep)
+                self.assertNotIn(k, with_m.static_keep)
+                self.assertIn(m, rate_cap.OVERRIDE_MODELS)
             return True
 
-        _forall(self, trials=80, seed=1401, gen=gen, prop=prop, label='hybrid-route-conservation')
+        _forall(self, trials=80, seed=1301, gen=gen, prop=prop, label='inherit-model-non-interference')
 
-        # CE-11: pad_radius=2 must stop at static_keep and never jump across it
-        gaps11 = [Gap(0, 5.0, flow_p98=0.05, flow_valid=200),
-                  Gap(1, 0.0, flow_p98=0.0, flow_valid=200),
-                  Gap(2, 1.0, flow_p98=0.01, flow_valid=200)]
-        rp11 = hybrid_route.plan_hybrid_routes([0, 1, 2, 3], gaps11, static_keep={2}, pad_radius=2)
-        self.assertEqual(rp11.engine_by_keep[3], hybrid_route.ENGINE_RIFE_CONFIRMED)
+    def test_p14_resolve_keep_models_matches_reference_overlap(self) -> None:
+        def gen(rng: random.Random):
+            n = rng.randint(8, 50)
+            keep = [0] + sorted(rng.sample(range(1, n), rng.randint(1, n - 1))) + [n]
+            static_keep = {k for k in keep[1:] if rng.random() < 0.2}
+            ovs = []
+            for _ in range(rng.randint(0, 6)):
+                s = rng.randint(0, n)
+                e = rng.randint(s + 1, n + 1)
+                m = rng.choice(rate_cap.OVERRIDE_MODES)
+                mdl = rng.choice([None, *rate_cap.OVERRIDE_MODELS])
+                ovs.append(rate_cap.RateOverride(s, e, m, 24.0 if m == 'cap' else None, mdl))
+            return keep, static_keep, ovs, n + 1
+
+        def prop(sample) -> bool:
+            keep, static_keep, ovs, total_frames = sample
+            got = rate_cap.resolve_keep_models(keep, ovs, total_frames, static_keep=static_keep)
+            norm = rate_cap.normalize_overrides(ovs, total_frames)
+            ref = {}
+            for a, b in zip(keep, keep[1:]):
+                if b in static_keep:
+                    continue
+                best_m, best_ov = None, 0
+                for o in norm:
+                    if o.model not in rate_cap.OVERRIDE_MODELS:
+                        continue
+                    ov_len = min(o.end_frame, b) - max(o.start_frame, a)
+                    if ov_len > best_ov:
+                        best_ov = ov_len
+                        best_m = o.model
+                if best_m is not None:
+                    ref[b] = best_m
+            self.assertEqual(got, ref)
+            return True
+
+        _forall(self, trials=100, seed=1401, gen=gen, prop=prop, label='resolve-keep-models-exact')
 
     def test_p15_config_sanitize_and_uibox_finiteness_ce3_ce4(self) -> None:
         weird_vals = [
@@ -920,8 +906,8 @@ class ForensicsHybridConfigUIPropertyTest(unittest.TestCase):
             self.assertIsNone(p.error)
             self.assertIn('--schedule', p.args)
             self.assertTrue(p.used_schedule)
-        # DRBA + fps_cap / repair / gimm always rejected
-        for kw in ({'fps_cap_enabled': True}, {'repair_fake60_enabled': True}, {'model': 'gimm_fast'}):
+        # DRBA + fps_cap / gimm always rejected
+        for kw in ({'fps_cap_enabled': True}, {'model': 'gimm_fast'}):
             opts = {'mode': 'auto', 'source': src, 'output': dst, 'model': '4.22_lite',
                     'cq': 29, 'dup_thr': 0.5, 'scene_thr': 20.0, 'drba': True, 'drba_strength': 1.0}
             opts.update(kw)
@@ -969,13 +955,13 @@ class ForensicsHybridConfigUIPropertyTest(unittest.TestCase):
 
             # CE-12: load_schedule ignores non-zero last-row InsertAfter in total
             csv_p = tdp / 'sched.csv'
-            csv_p.write_text('KeepIndex,InsertAfter,Chroma,Static,Engine\n0,1,0,0,2\n2,99,0,1,1\n', encoding='utf-8')
+            csv_p.write_text('KeepIndex,InsertAfter,Chroma,Static,Model\n0,1,0,0,4.22_lite\n2,99,0,1,gimm_fast\n', encoding='utf-8')
             keep, ins_before, total, _fi, static_rows, route = load_schedule(csv_p)
             self.assertEqual(keep, {0, 2})
             self.assertEqual(ins_before, {2: 1})
             self.assertEqual(total, 3)  # 2 kept + 1 insert, NOT 2 + 100
             self.assertEqual(static_rows, {2})
-            self.assertEqual(route, {0: 2, 2: 1})
+            self.assertEqual(route, {0: '4.22_lite', 2: 'gimm_fast'})
 
 
 if __name__ == '__main__':

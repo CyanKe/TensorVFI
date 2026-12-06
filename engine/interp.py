@@ -69,6 +69,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from tensorrife import config as _tr_config  # noqa: E402
 from tensorrife.domain import timeline  # noqa: E402
 from tensorrife.adapters import gimm as gimm_adapter  # noqa: E402
+from tensorrife.adapters import rife as rife_adapter  # noqa: E402
 
 import numpy as np
 
@@ -119,7 +120,7 @@ DYN_OPT_HW = (1088, 1920)
 
 MODEL_MODULO = dict(_tr_config.MODEL_MODULO)
 GIMM_MODELS = _tr_config.GIMM_MODELS
-ALL_MODELS = tuple(MODEL_FILES) + GIMM_MODELS + ('hybrid',)
+ALL_MODELS = tuple(MODEL_FILES) + GIMM_MODELS
 TRTEXEC = ROOT / 'runtime' / 'vapoursynth' / 'vs-plugins' / 'vsmlrt-cuda' / 'trtexec.exe'
 NVCC = Path(r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe')
 VCVARS = Path(r'E:\MSVC\Product\VC\Auxiliary\Build\vcvars64.bat')
@@ -665,34 +666,40 @@ def run_native(args):
     kb = np.float32(info['kb'])
     full_range = 1 if info['full_range'] else 0
 
-    is_gimm_only = args.model in GIMM_MODELS
-    is_hybrid = (args.model == 'hybrid')
-    need_rife = not is_gimm_only
-    need_gimm = is_gimm_only or is_hybrid
-    rife_model = (
-        getattr(args, 'hybrid_rife', '4.22_lite') if is_hybrid
-        else (args.model if need_rife else None)
-    )
-    if rife_model is not None and rife_model not in MODEL_FILES:
-        rife_model = '4.22_lite'
-    req_gimm_profile = (
-        ('quality' if args.model == 'gimm_quality' else 'fast') if is_gimm_only
-        else (getattr(args, 'hybrid_gimm', 'fast') if is_hybrid else None)
-    )
-    hybrid_flow_thr = max(0.005, float(getattr(args, 'hybrid_flow_thr', 0.036)))
-    hybrid_pad = max(0, int(getattr(args, 'hybrid_pad', 1)))
+    # 提前读取调度表，以便在分配显存和加载 TensorRT 引擎前汇总本趟涉及的全部模型（全局 + 手动区间）
+    keep_set = None
+    insert_before: dict[int, int] = {}
+    sched_total = 0
+    force_infer: set[int] = set()
+    static_rows: set[int] = set()
+    model_route: dict[int, str] = {}
+    if getattr(args, 'schedule', None):
+        (keep_set, insert_before, sched_total,
+         force_infer, static_rows, model_route) = load_schedule(args.schedule)
 
-    modulo = max(32, MODEL_MODULO[rife_model]) if rife_model else 32
+    global_model = args.model if args.model in ALL_MODELS else '4.22_lite'
+    used_models: list[str] = [global_model]
+    for m in model_route.values():
+        if m in ALL_MODELS and m not in used_models:
+            used_models.append(m)
+    used_rife = [m for m in used_models if m in MODEL_FILES]
+    used_gimm = [m for m in used_models if m in GIMM_MODELS]
+    need_rife = bool(used_rife)
+    need_gimm = bool(used_gimm)
+    is_gimm_only = need_gimm and not need_rife
+
+    modulo = max([32] + [MODEL_MODULO.get(m, 32) for m in used_rife])
     padded_width = (width + modulo - 1) // modulo * modulo
     padded_height = (height + modulo - 1) // modulo * modulo
 
-    eff_gimm_profile = None
-    if need_gimm:
-        eff_gimm_profile = gimm_adapter.effective_profile(
-            req_gimm_profile or 'fast', padded_width, padded_height)
-        if req_gimm_profile == 'quality' and eff_gimm_profile == 'fast':
-            print(f'[GIMM] 输入分辨率 {width}×{height} 低于 960×544，'
-                  f'自动降档为 Fast (480×272) 以满足 ds <= 1.0', flush=True)
+    gimm_profile_map: dict[str, str] = {}
+    for gm in used_gimm:
+        req_prof = 'quality' if gm == 'gimm_quality' else 'fast'
+        eff_prof = gimm_adapter.effective_profile(req_prof, padded_width, padded_height)
+        if req_prof == 'quality' and eff_prof == 'fast':
+            print(f'[GIMM] 输入分辨率 {width}×{height} 像素面积低于 Quality 预算，'
+                  f'自动降档为 Fast 动态预算以满足 ds <= 1.0', flush=True)
+        gimm_profile_map[gm] = eff_prof
     # 目标帧率：把"源帧 i 落在输出的第几个槽位"定成 slot(i)，
     # 每个间隙要插多少帧就变成 slot(b) - slot(a) - 1，天然支持任意倍率
     # （含 2.4× 这种非整数倍），总帧数也不会漂移。
@@ -730,33 +737,37 @@ def run_native(args):
                         width=width, height=height, fps_in=fps, fps_out=out_fps)
         report_progress('engine', streams=1)
 
+    drba_on = bool(getattr(args, 'drba', False))
+    drm_dir = getattr(args, 'drm_dir', None)
+    rife_scale = rife_adapter.normalize_rife_scale(getattr(args, 'rife_scale', 'auto'))
+    legacy_rife_engine = bool(args.engine and len(used_rife) == 1 and used_rife[0] == global_model)
+
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = context = None
-    in_channels = 11 if need_rife else 6
+    rife_engines: dict[str, tuple[object, object]] = {}
+    rife_pipes: dict[str, object] = {}
+    in_channels = 11 if legacy_rife_engine else (7 if (drba_on or drm_dir) else 6)
     expected = (1, in_channels, padded_height, padded_width)
     output_shape = (1, 3, padded_height, padded_width)
-    if need_rife:
-        if args.engine:
-            engine_path = args.engine.resolve()
-        else:
-            engine_path = ensure_engine(
-                rife_model, padded_width, padded_height,
-                dynamic=(getattr(args, 'engine_mode', 'static') == 'dynamic'))
-        engine = runtime.deserialize_cuda_engine(engine_path.read_bytes())
-        if engine is None:
+    if legacy_rife_engine:
+        rm = used_rife[0]
+        engine_path = args.engine.resolve()
+        eng = runtime.deserialize_cuda_engine(engine_path.read_bytes())
+        if eng is None:
             raise RuntimeError(f'Failed to deserialize engine: {engine_path}')
-        input_shape = tuple(engine.get_tensor_shape('input'))
-        output_shape = tuple(engine.get_tensor_shape('output'))
+        input_shape = tuple(eng.get_tensor_shape('input'))
+        out_shp = tuple(eng.get_tensor_shape('output'))
         dynamic = any(d < 0 for d in input_shape)
         if not dynamic and input_shape != expected:
             raise RuntimeError(f'Engine input shape {input_shape} != expected {expected}')
-        context = engine.create_execution_context()
-        context.set_input_shape('input', expected)
+        ctx = eng.create_execution_context()
+        ctx.set_input_shape('input', expected)
         if dynamic:
-            output_shape = tuple(context.get_tensor_shape('output'))
-            if output_shape[0] < 0:
-                raise RuntimeError(f'动态引擎输出形状未解析：{output_shape}')
-            print(f'[engine] 动态形状引擎：输入 {expected} → 输出 {output_shape}', flush=True)
+            out_shp = tuple(ctx.get_tensor_shape('output'))
+            if out_shp[0] < 0:
+                raise RuntimeError(f'动态引擎输出形状未解析：{out_shp}')
+            print(f'[engine] 动态形状引擎({rm})：输入 {expected} → 输出 {out_shp}', flush=True)
+        output_shape = out_shp
+        rife_engines[rm] = (eng, ctx)
 
     stream_ptr = check(rt.cudaStreamCreate(), 'cudaStreamCreate')
     ext_stream = cp.cuda.ExternalStream(int(stream_ptr))
@@ -783,33 +794,50 @@ def run_native(args):
     check(rt.cudaStreamSynchronize(stream_ptr), 'stream sync')
 
     module = cp.RawModule(path=str(KERNELS))
-    gimm_pipe = None
+    if need_rife and not legacy_rife_engine:
+        from engine.rife_trt import RifeTrtPipeline, ensure_rife_engines
+        for rm in used_rife:
+            rife_paths = ensure_rife_engines(rm, MODEL_FILES[rm], engine_dir=ENGINE_DIR)
+            pipe = RifeTrtPipeline(
+                runtime, cp, rt, check, module,
+                model_name=rm,
+                h_pad=padded_height,
+                w_pad=padded_width,
+                engine_paths=rife_paths,
+                rife_scale=rife_scale,
+                stream_ptr=stream_ptr,
+            )
+            rife_pipes[rm] = pipe
+            print(f'[RIFE] 全动态拆分 FP16 ({rm})：work={pipe.w_f}×{pipe.h_f} '
+                  f'(scale={rife_scale}) 输出对齐 {padded_width}×{padded_height}',
+                  flush=True)
+    gimm_pipes: dict[str, object] = {}
     if need_gimm:
         from engine.gimm_trt import GimmTrtPipeline, ensure_gimm_engines
-        gimm_paths = ensure_gimm_engines(
-            eff_gimm_profile,
-            engine_dir=ENGINE_DIR,
-            staging_dir=ENGINE_STAGING,
-            prefer_staging=PREFER_STAGING,
-            trtexec=TRTEXEC,
-        )
-        gimm_pipe = GimmTrtPipeline(
-            runtime, trt, cp, rt, check, module,
-            h_pad=padded_height, w_pad=padded_width,
-            profile=eff_gimm_profile, engine_paths=gimm_paths,
-        )
-        w_ds, h_ds = gimm_pipe.w_ds, gimm_pipe.h_ds
-        if is_hybrid:
-            print(f'[Hybrid] RIFE={rife_model} + GIMM-VFI-R-P({eff_gimm_profile} {w_ds}×{h_ds}) '
-                  f'flow_thr={hybrid_flow_thr * 100:.1f}% pad=±{hybrid_pad}', flush=True)
-        else:
-            print(f'[GIMM] 纯 TensorRT FP16：profile={eff_gimm_profile} ({w_ds}×{h_ds}) '
+        for eff_prof in dict.fromkeys(gimm_profile_map.values()):
+            gimm_paths = ensure_gimm_engines(
+                eff_prof,
+                engine_dir=ENGINE_DIR,
+                staging_dir=ENGINE_STAGING,
+                prefer_staging=PREFER_STAGING,
+                trtexec=TRTEXEC,
+            )
+            pipe = GimmTrtPipeline(
+                runtime, trt, cp, rt, check, module,
+                h_pad=padded_height, w_pad=padded_width,
+                profile=eff_prof, engine_paths=gimm_paths,
+            )
+            gimm_pipes[eff_prof] = pipe
+            print(f'[GIMM] 纯 TensorRT FP16：profile={eff_prof} ({pipe.w_ds}×{pipe.h_ds}) '
                   f'输出对齐 {padded_width}×{padded_height}', flush=True)
+    if len(used_models) > 1:
+        extra = ', '.join(m for m in used_models if m != global_model)
+        print(f'[Multi-Model] 全局={global_model} · 区间覆写=[{extra}] · '
+              f'统一对齐 {padded_width}×{padded_height} (mod={modulo})', flush=True)
 
-    init_static = module.get_function('init_rife_static')
-    set_timestep_kernel = module.get_function('set_timestep')
+    init_static = module.get_function('init_rife_static') if legacy_rife_engine else None
+    set_timestep_kernel = module.get_function('set_timestep') if legacy_rife_engine else None
     # DRBA-PATCH 可选：逐像素 timestep（DRBA）
-    drm_dir = getattr(args, 'drm_dir', None)
     drm_host = np.zeros(plane, np.float32) if drm_dir else None
     drm_used = 0
     drm_missing = 0
@@ -831,9 +859,8 @@ def run_native(args):
         return table.astype(np.float32).reshape(-1) / 255.0
 
     # ---- 零拷贝内联模式：光流引擎直接读 RIFE 输入张量的 ch0-2 / ch3-5 ----
-    drba_on = bool(getattr(args, 'drba', False))
     if drba_on and is_gimm_only:
-        raise RuntimeError('全量 GIMM-VFI-R-P 不支持 --drba 逐像素节奏保护，请改用 RIFE 或混合路由')
+        raise RuntimeError('全量 GIMM-VFI-R-P 不支持 --drba 逐像素节奏保护，请改用 RIFE 或关闭 DRBA')
     drba_ctx = drba_flow_out = drba_prev_mag = drba_kernel = None
     drba_scale = drba_offset = None
     drba_first = True
@@ -881,37 +908,14 @@ def run_native(args):
     nv12_to_p010_kernel = (
         module.get_function('nv12_to_p010') if upconvert_nv12_to_p010 else None
     )
-    if need_rife:
+    if legacy_rife_engine:
         with ext_stream:
             init_static(((plane + 255) // 256,), (256,),
                         (input_tensor, padded_height, padded_width))
         check(rt.cudaStreamSynchronize(stream_ptr), 'init static')
-
-    # 混合路由零拷贝在线 480x270 缩略图与 1 帧前瞻缓冲（严格双向 ±1 帧不跨转场迟滞，防解码池死锁）
-    use_lookahead = is_hybrid and hybrid_pad > 0
-    thumb_kernel = thumb_dev = dis_flow = None
-    thumb_w = thumb_h = 0
-    thumb_grid = (1, 1)
-    pend_rgb0 = pend_rgb1 = pend_native_buf = pend_native_frame = None
-    if is_hybrid:
-        if width >= height:
-            thumb_h = min(height, 270)
-            thumb_w = max(64, min(640, int(round(thumb_h * width / max(1, height))) // 2 * 2))
-        else:
-            thumb_w = min(width, 270)
-            thumb_h = max(64, min(640, int(round(thumb_w * height / max(1, width))) // 2 * 2))
-        thumb_kernel = module.get_function('p010_y_to_u8' if dec_fmt == 'P010' else 'nv12_y_to_u8')
-        thumb_dev = cp.empty((thumb_h, thumb_w), dtype=cp.uint8)
-        thumb_grid = ((thumb_w + 15) // 16, (thumb_h + 15) // 16)
-        if use_lookahead:
-            pend_rgb0 = cp.empty((1, 3, padded_height, padded_width), dtype=cp.float32)
-            pend_rgb1 = cp.empty((1, 3, padded_height, padded_width), dtype=cp.float32)
-            if enc_fmt == 'P010':
-                pend_native_buf = cp.empty(width * height * 3 // 2, dtype=cp.uint16)
-                pend_native_frame = P010Frame(pend_native_buf, width, height)
-            else:
-                pend_native_buf = cp.empty(width * height * 3 // 2, dtype=cp.uint8)
-                pend_native_frame = EncoderFrame(pend_native_buf, width, height)
+        for _eng, ctx in rife_engines.values():
+            ctx.set_tensor_address('input', int(input_tensor.data.ptr))
+            ctx.set_tensor_address('output', int(output_tensor.data.ptr))
 
     block_2d = (16, 16)
     grid_2d = ((width // 2 + 15) // 16, (height // 2 + 15) // 16)
@@ -962,38 +966,16 @@ def run_native(args):
             return orig_enc_frame
         return NativeFrame(views, width, height, dec_fmt)
 
-    def extract_thumb(views):
-        y = views[0].__cuda_array_interface__
-        with ext_stream:
-            thumb_kernel(thumb_grid, (16, 16),
-                         (int(y['data'][0]), int(y['strides'][0]),
-                          width, height, thumb_dev, thumb_w, thumb_h))
-        sync()
-        return thumb_dev.get()
-
-    def online_dis_trigger(prev_thumb, cur_thumb):
-        nonlocal dis_flow
-        if prev_thumb is None or cur_thumb is None:
-            return False
-        if dis_flow is None:
-            import cv2
-            dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
-        flow = dis_flow.calc(prev_thumb, cur_thumb, None)
-        mag = np.hypot(flow[..., 0], flow[..., 1])
-        p98_pct = float(np.percentile(mag, 98)) / float(max(1, min(thumb_w, thumb_h)))
-        return p98_pct >= hybrid_flow_thr
-
     def middle_to_output():
         with ext_stream:
             rgbf_to_output(grid_2d, block_2d,
                            (middle_buffer, output_tensor, width, height,
                             padded_width, padded_height, kr, kb, full_range))
 
-    def infer_rife():
-        context.set_tensor_address('input', int(input_tensor.data.ptr))
-        context.set_tensor_address('output', int(output_tensor.data.ptr))
-        if not context.execute_async_v3(stream_handle=int(stream_ptr)):
-            raise RuntimeError('TensorRT execute_async_v3 failed')
+    def infer_rife(model_name):
+        ctx = rife_engines[model_name][1]
+        if not ctx.execute_async_v3(stream_handle=int(stream_ptr)):
+            raise RuntimeError(f'TensorRT execute_async_v3 failed ({model_name})')
 
     bitrate = '120M' if enc_fmt == 'P010' else '80M'
     maxbitrate = '160M' if enc_fmt == 'P010' else '120M'
@@ -1036,22 +1018,14 @@ def run_native(args):
                       else args.max_frames)
         expected_frames = min(expected_frames, args.max_frames)
         out_frames = timeline.nominal_frames(src_frames, ratio)
-    # 调度模式：按重复帧的实际位置决定每个间隙补几帧，输出精确落在原时间轴上
-    keep_set = None
-    insert_before = {}
-    force_infer: set[int] = set()
-    static_rows: set[int] = set()
-    engine_route: dict[int, int] = {}
-    if args.schedule:
-        (keep_set, insert_before, sched_total,
-         force_infer, static_rows, engine_route) = load_schedule(args.schedule)
+    if keep_set is not None:
         expected_frames = sched_total
         route_note = ''
-        if is_hybrid and engine_route:
-            g_cnt = sum(1 for v in engine_route.values() if v == 1)
-            r_cnt = sum(1 for v in engine_route.values() if v == 2)
-            v_cnt = sum(1 for v in engine_route.values() if v == 0)
-            route_note = f', route(gimm={g_cnt}, rife={r_cnt}, verify={v_cnt})'
+        if model_route:
+            by_m: dict[str, int] = {}
+            for m in model_route.values():
+                by_m[m] = by_m.get(m, 0) + 1
+            route_note = ', models(' + ', '.join(f'{k}={v}' for k, v in by_m.items()) + ')'
         print(f'Schedule: {len(keep_set)} keep + '
               f'{sum(insert_before.values())} insert = {sched_total} frames'
               + (f' (static spans={len(static_rows)}, force_infer={len(force_infer)}{route_note})'
@@ -1064,9 +1038,7 @@ def run_native(args):
     encoded_original = 0
     encoded_middle = 0
     scene_holds = 0
-    rife_frames = 0
-    gimm_frames = 0
-    online_dis_calls = 0
+    model_frames: dict[str, int] = {}
     index = 0
     prev_keep = 0
     last_views = None
@@ -1175,7 +1147,6 @@ def run_native(args):
     ui_grid = ((width + 15) // 16, (height + 15) // 16)
     MAX_UI_DROPPED = 6
     cur_ui_pool: list = []
-    pend_ui_pool: list = []
     cur_ui_drops: dict[int, int] = {}
     ui_applied_frames = 0
     if ui_protect_active:
@@ -1190,8 +1161,6 @@ def run_native(args):
             ui_n_boxes = 0
             ui_boxes_dev = cp.asarray(np.zeros(4, dtype=np.float32))
         cur_ui_pool = [cp.empty(3 * plane, dtype=cp.float32) for _ in range(MAX_UI_DROPPED)]
-        if use_lookahead:
-            pend_ui_pool = [cp.empty(3 * plane, dtype=cp.float32) for _ in range(MAX_UI_DROPPED)]
         print(f'[UI Protect] mode={ui_protect_mode} boxes={ui_n_boxes} '
               f'diff_thr={float(ui_diff_thr):g}', flush=True)
 
@@ -1220,17 +1189,20 @@ def run_native(args):
         ui_applied_frames += 1
 
     def emit_transition(bitstream, rgb0_ptr, rgb1_ptr, native_frame_obj,
-                        h, is_cut_t, static_t, cur_idx, prev_idx, use_gimm,
-                        rgb_already_in_input=False, ui_drop_map=None):
+                        h, is_cut_t, static_t, cur_idx, prev_idx, row_model,
+                        ui_drop_map=None):
         nonlocal encoded_middle, encoded_original, static_skipped, scene_holds
-        nonlocal rife_frames, gimm_frames, drba_first, prev_gap_len, drm_used, drm_missing
+        nonlocal drba_first, prev_gap_len, drm_used, drm_missing
 
         d2d = rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice
         rgb_bytes = 3 * plane * 4
         out_ptr = int(output_tensor.data.ptr)
+        active_model = row_model if (row_model in ALL_MODELS) else global_model
 
         if h > 0:
             if static_t:
+                for p in rife_pipes.values():
+                    p.invalidate_cache()
                 sync()
                 for _ in range(h):
                     bitstream.write(packets_to_bytes(encoder.Encode(native_frame_obj)))
@@ -1238,6 +1210,8 @@ def run_native(args):
                     encoded_middle += 1
                     static_skipped += 1
             elif is_cut_t:
+                for p in rife_pipes.values():
+                    p.invalidate_cache()
                 # 转场冻结：零 TRT 推理，直接把前一保留帧 RGB 拷入 output_tensor 转 YUV 编码 h 次
                 check(rt.cudaMemcpyAsync(out_ptr, int(rgb0_ptr), rgb_bytes, d2d, stream_ptr),
                       'cut freeze copy')
@@ -1250,14 +1224,17 @@ def run_native(args):
                     tick('5_encode_mid')
                     encoded_middle += 1
                     scene_holds += 1
-            elif use_gimm:
+            elif active_model in GIMM_MODELS:
+                for p in rife_pipes.values():
+                    p.invalidate_cache()
+                pipe = gimm_pipes[gimm_profile_map[active_model]]
                 gpu_begin()
-                gimm_pipe.prepare_pair(rgb0_ptr, rgb1_ptr, stream_ptr, ext_stream)
+                pipe.prepare_pair(rgb0_ptr, rgb1_ptr, stream_ptr, ext_stream)
                 gpu_end('A_gimm_head')
                 for k in range(1, h + 1):
                     alpha = timeline.timestep(k, h)
                     gpu_begin()
-                    gimm_pipe.synthesize_at(
+                    pipe.synthesize_at(
                         alpha, rgb0_ptr, rgb1_ptr, out_ptr, stream_ptr, ext_stream)
                     apply_ui_protect(rgb0_ptr, out_ptr, prev_idx, cur_idx, alpha, ui_drop_map)
                     gpu_end('A_infer_gimm')
@@ -1269,15 +1246,8 @@ def run_native(args):
                     bitstream.write(packets_to_bytes(encoder.Encode(middle_frame)))
                     tick('5_encode_mid')
                     encoded_middle += 1
-                    gimm_frames += 1
+                    model_frames[active_model] = model_frames.get(active_model, 0) + 1
             else:
-                if not rgb_already_in_input:
-                    check(rt.cudaMemcpyAsync(
-                        int(input_tensor.data.ptr), int(rgb0_ptr),
-                        rgb_bytes, d2d, stream_ptr), 'rife stage rgb0')
-                    check(rt.cudaMemcpyAsync(
-                        int(input_tensor.data.ptr) + rgb_bytes, int(rgb1_ptr),
-                        rgb_bytes, d2d, stream_ptr), 'rife stage rgb1')
                 drm_used_map = load_drm(cur_idx) if drm_dir else None
                 drba_ready_t = False
                 if drba_on:
@@ -1299,31 +1269,50 @@ def run_native(args):
                                            (input_tensor, plane, np.float32(_strength)))
                         drba_ready_t = True
                         drm_used += 1
+                rife_pipe = rife_pipes.get(active_model)
+                if rife_pipe is not None:
+                    for rm_name, p in rife_pipes.items():
+                        if rm_name != active_model:
+                            p.invalidate_cache()
+                    gpu_begin()
+                    rife_pipe.prepare_pair(
+                        prev_idx, cur_idx, rgb0_ptr, rgb1_ptr, stream_ptr, ext_stream)
+                    gpu_end('A_rife_enc')
+                t_map_base = int(input_tensor.data.ptr) + 6 * plane * 4
                 for k in range(1, h + 1):
                     alpha = timeline.timestep(k, h)
+                    cur_t_map_ptr = 0
                     if drba_ready_t:
                         if h > 1:
                             with ext_stream:
                                 drba_offset(((plane + 255) // 256,), (256,),
                                             (input_tensor, plane, np.float32(alpha - 0.5)))
+                        cur_t_map_ptr = t_map_base
                     elif drm_host is None:
-                        with ext_stream:
-                            set_timestep_kernel(
-                                ((plane + 255) // 256,), (256,),
-                                (input_tensor, plane, np.float32(alpha)))
+                        if legacy_rife_engine:
+                            with ext_stream:
+                                set_timestep_kernel(
+                                    ((plane + 255) // 256,), (256,),
+                                    (input_tensor, plane, np.float32(alpha)))
                     else:
                         if drm_used_map is None:
                             drm_missing += 1
                         else:
                             drm_host[:] = drm_used_map
                             check(rt.cudaMemcpyAsync(
-                                int(input_tensor.data.ptr) + 6 * plane * 4,
+                                t_map_base,
                                 int(drm_host.ctypes.data), plane * 4,
                                 rt.cudaMemcpyKind.cudaMemcpyHostToDevice,
                                 stream_ptr), 'upload drm')
+                            cur_t_map_ptr = t_map_base
                             drm_used += 1
                     gpu_begin()
-                    infer_rife()
+                    if rife_pipe is not None:
+                        rife_pipe.synthesize_at(
+                            alpha, out_ptr, stream_ptr, ext_stream,
+                            t_map_ptr=cur_t_map_ptr)
+                    else:
+                        infer_rife(active_model)
                     apply_ui_protect(rgb0_ptr, out_ptr, prev_idx, cur_idx, alpha, ui_drop_map)
                     gpu_end('A_infer')
                     gpu_begin()
@@ -1334,7 +1323,7 @@ def run_native(args):
                     bitstream.write(packets_to_bytes(encoder.Encode(middle_frame)))
                     tick('5_encode_mid')
                     encoded_middle += 1
-                    rife_frames += 1
+                    model_frames[active_model] = model_frames.get(active_model, 0) + 1
 
         sync()
         bitstream.write(packets_to_bytes(encoder.Encode(native_frame_obj)))
@@ -1345,11 +1334,6 @@ def run_native(args):
             report_progress('render', current=done_units,
                             total=out_frames,
                             src=cur_idx + 1, src_total=src_frames)
-
-    thumb_prev = None
-    pending_trans = None
-    prev_online_raw = False
-    prev_was_cut = False
 
     try:
         with bitstream_path.open('wb') as bitstream:
@@ -1429,17 +1413,10 @@ def run_native(args):
                         'update diff ref')
                     have_ref = True
 
-                thumb_cur = extract_thumb(views) if is_hybrid else None
-
                 if not have_prev:
-                    if use_lookahead:
-                        to_rgb_buf(pend_rgb1, views, 0)
-                        copy_native_to_buf(views, pend_native_buf)
-                        first_frame = pend_native_frame
-                    else:
-                        to_rgb(views, 0)
-                        to_rgb(views, 3)
-                        first_frame = prepare_native_frame(views)
+                    to_rgb(views, 0)
+                    to_rgb(views, 3)
+                    first_frame = prepare_native_frame(views)
                     sync()
                     bitstream.write(packets_to_bytes(
                         encoder.Encode(first_frame)))
@@ -1447,7 +1424,6 @@ def run_native(args):
                     encoded_original += 1
                     have_prev = True
                     last_views = views
-                    thumb_prev = thumb_cur
                     prev_keep = index
                     index += 1
                     if args.progress:
@@ -1462,75 +1438,24 @@ def run_native(args):
                     h = max(0, slot(index) - slot(prev_keep) - 1)
                 pending = 0
 
-                sched_gimm = False
-                online_raw = False
-                if is_hybrid and h > 0 and not is_cut and not static_gap:
-                    r_code = engine_route.get(index, 0) if engine_route else 0
-                    if r_code == 1:
-                        sched_gimm = True
-                    elif r_code == 2:
-                        sched_gimm = False
-                    elif scene_detect and box_diff < 1.0:
-                        online_raw = False
-                    else:
-                        online_raw = online_dis_trigger(thumb_prev, thumb_cur)
-                        online_dis_calls += 1
-                thumb_prev = thumb_cur
-
-                if use_lookahead:
-                    cur_meta = (h, is_cut, static_gap, index, prev_keep,
-                                sched_gimm, online_raw, dict(cur_ui_drops))
-                    cur_ui_drops.clear()
-                    if pending_trans is not None:
-                        (p_h, p_cut, p_static, p_idx, p_prev, p_sg, p_or, p_drops) = pending_trans
-                        use_gimm_p = (
-                            (not p_cut) and (not p_static) and (
-                                p_sg
-                                or p_or
-                                or (prev_online_raw and not prev_was_cut)
-                                or (online_raw and not is_cut)
-                            )
-                        )
-                        emit_transition(
-                            bitstream,
-                            int(pend_rgb0.data.ptr),
-                            int(pend_rgb1.data.ptr),
-                            pend_native_frame,
-                            p_h, p_cut, p_static, p_idx, p_prev,
-                            use_gimm=use_gimm_p,
-                            rgb_already_in_input=False,
-                            ui_drop_map=p_drops,
-                        )
-                        prev_online_raw = p_or
-                        prev_was_cut = p_cut
-                    # 指针轮换：旧 pend_rgb1 (= prev_keep) 零拷贝晋升为新 pend_rgb0，新帧直接写进 pend_rgb1
-                    pend_rgb0, pend_rgb1 = pend_rgb1, pend_rgb0
-                    if ui_protect_active:
-                        pend_ui_pool, cur_ui_pool = cur_ui_pool, pend_ui_pool
-                    to_rgb_buf(pend_rgb1, views, 0)
-                    copy_native_to_buf(views, pend_native_buf)
-                    pending_trans = cur_meta
-                else:
-                    check(rt.cudaMemcpyAsync(
-                        int(input_tensor.data.ptr) + 0,
-                        int(input_tensor.data.ptr) + 3 * plane * 4,
-                        3 * plane * 4,
-                        rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
-                        stream_ptr), 'copy previous frame')
-                    to_rgb(views, 3)
-                    use_gimm_now = is_gimm_only or (is_hybrid and (sched_gimm or online_raw))
-                    emit_transition(
-                        bitstream,
-                        int(input_tensor.data.ptr),
-                        int(input_tensor.data.ptr) + 3 * plane * 4,
-                        prepare_native_frame(views),
-                        h, is_cut, static_gap, index, prev_keep,
-                        use_gimm=use_gimm_now,
-                        rgb_already_in_input=True,
-                        ui_drop_map=cur_ui_drops,
-                    )
-                    cur_ui_drops.clear()
-                    last_views = views
+                check(rt.cudaMemcpyAsync(
+                    int(input_tensor.data.ptr) + 0,
+                    int(input_tensor.data.ptr) + 3 * plane * 4,
+                    3 * plane * 4,
+                    rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+                    stream_ptr), 'copy previous frame')
+                to_rgb(views, 3)
+                emit_transition(
+                    bitstream,
+                    int(input_tensor.data.ptr),
+                    int(input_tensor.data.ptr) + 3 * plane * 4,
+                    prepare_native_frame(views),
+                    h, is_cut, static_gap, index, prev_keep,
+                    row_model=model_route.get(index, global_model),
+                    ui_drop_map=cur_ui_drops,
+                )
+                cur_ui_drops.clear()
+                last_views = views
 
                 prev_keep = index
                 index += 1
@@ -1538,38 +1463,13 @@ def run_native(args):
                     print(f'processed {index}/{src_frames or "?"} frames',
                           flush=True)
 
-            # 冲洗混合 1 帧前瞻队列里的最后一个过渡
-            if use_lookahead and pending_trans is not None:
-                (p_h, p_cut, p_static, p_idx, p_prev, p_sg, p_or, p_drops) = pending_trans
-                use_gimm_p = (
-                    (not p_cut) and (not p_static) and (
-                        p_sg
-                        or p_or
-                        or (prev_online_raw and not prev_was_cut)
-                    )
-                )
-                emit_transition(
-                    bitstream,
-                    int(pend_rgb0.data.ptr),
-                    int(pend_rgb1.data.ptr),
-                    pend_native_frame,
-                    p_h, p_cut, p_static, p_idx, p_prev,
-                    use_gimm=use_gimm_p,
-                    rgb_already_in_input=False,
-                    ui_drop_map=p_drops,
-                )
-                pending_trans = None
-
             # 末尾若是一段重复帧 / 还有槽位没填，没有"下一帧"可以挂插值：
             # 直接重复最后一帧补足槽位数，否则静态片尾（片尾卡、定格）会被裁掉。
             if keep_set is None and have_prev:
                 tail = timeline.slot(index, ratio) - 1 - slot(prev_keep)
                 if tail > 0:
-                    if use_lookahead:
-                        tail_frame = pend_native_frame
-                    else:
-                        tail_frame = prepare_native_frame(last_views)
-                        sync()
+                    tail_frame = prepare_native_frame(last_views)
+                    sync()
                     for _ in range(tail):
                         bitstream.write(packets_to_bytes(encoder.Encode(tail_frame)))
                         encoded_original += 1
@@ -1601,12 +1501,9 @@ def run_native(args):
         if ui_protect_active:
             print(f'UI protect: mode={ui_protect_mode}, boxes={ui_n_boxes}, '
                   f'applied={ui_applied_frames} 个插值帧', flush=True)
-        if is_hybrid:
-            tot_inf = max(1, rife_frames + gimm_frames)
-            print(f'Hybrid router: RIFE({rife_model})={rife_frames} 帧, '
-                  f'GIMM({eff_gimm_profile})={gimm_frames} 帧 '
-                  f'({gimm_frames / tot_inf * 100:.1f}%), online_dis={online_dis_calls} 次',
-                  flush=True)
+        if len(model_frames) > 1:
+            summary = ', '.join(f'{m}={cnt} 帧' for m, cnt in model_frames.items())
+            print(f'Model dispatch: {summary}', flush=True)
         print(f'GPU pipeline: {index} source frames, {encoded_original} original + '
               f'{encoded_middle} interpolated encodes, {elapsed:.2f}s'
               + (f', {scene_holds} interpolated slots frozen at scene cuts'
@@ -1625,10 +1522,14 @@ def run_native(args):
         emitted = encoded_original + encoded_middle
         report_progress('done', current=emitted, total=max(emitted, out_frames),
                         output=str(target))
-    if gimm_pipe is not None:
-        gimm_pipe.close()
+    for pipe in gimm_pipes.values():
+        pipe.close()
+    gimm_pipes.clear()
+    for pipe in rife_pipes.values():
+        pipe.close()
+    rife_pipes.clear()
+    rife_engines.clear()
     del decoder, encoder, middle_frame, input_tensor, output_tensor
-    del pend_rgb0, pend_rgb1, pend_native_buf, pend_native_frame, thumb_dev
     del orig_enc_buf, orig_enc_frame
     import gc
     gc.collect()
@@ -1640,31 +1541,31 @@ def run_native(args):
 
 
 def run(args):
-    """统一走原生色深/10-bit/多编码器/混合路由零拷贝管线（已移除旧 8-bit RGBP H.264 原型分支）。"""
+    """统一走原生色深/10-bit/多编码器/逐区间多模型零拷贝管线。"""
     return run_native(args)
 
 
 def load_schedule(path):
-    """Read a KeepIndex,InsertAfter[,Chroma[,Static[,Engine]]] CSV.
+    """Read a KeepIndex,InsertAfter[,Chroma[,Static[,Model]]] CSV.
 
-    Returns (keep_set, insert_before, total, force_infer, static_rows, engine_route):
+    Returns (keep_set, insert_before, total, force_infer, static_rows, model_route):
     * ``insert_before`` maps a kept source frame index to the number of frames
       to synthesize between the previous kept frame and this one;
     * ``force_infer`` marks gaps with subtle real changes (chroma jump / small
       icon / text fade) that MUST NOT be skipped by ``--skip-static``;
     * ``static_rows`` marks verified true-static spans (start & end frames
       identical) that should be copied directly without inference;
-    * ``engine_route`` (optional col 5) maps a kept frame index to 0=online verify,
-      1=pre-flagged GIMM, 2=confirmed RIFE.
+    * ``model_route`` (optional col 5 ``Model``) maps a kept frame index to a
+      specific model name (from ``ALL_MODELS``); omitted/empty uses global ``--model``.
     """
     import csv
     rows = []
     force_infer: set[int] = set()
     static_rows: set[int] = set()
-    engine_route: dict[int, int] = {}
+    model_route: dict[int, str] = {}
     with path.open(newline='', encoding='utf-8-sig') as handle:
         reader = csv.DictReader(handle)
-        has_engine = bool(reader.fieldnames and 'Engine' in reader.fieldnames)
+        has_model = bool(reader.fieldnames and 'Model' in reader.fieldnames)
         for row in reader:
             index = int(row['KeepIndex'])
             rows.append((index, int(row['InsertAfter'])))
@@ -1678,11 +1579,10 @@ def load_schedule(path):
                     static_rows.add(index)
             except (TypeError, ValueError):
                 pass
-            if has_engine:
-                try:
-                    engine_route[index] = int(row.get('Engine') or 0)
-                except (TypeError, ValueError):
-                    engine_route[index] = 0
+            if has_model:
+                m_val = str(row.get('Model') or '').strip()
+                if m_val in ALL_MODELS:
+                    model_route[index] = m_val
     if not rows:
         raise ValueError(f'Empty schedule: {path}')
     keep = {index for index, _ in rows}
@@ -1690,7 +1590,7 @@ def load_schedule(path):
     for i in range(len(rows) - 1):
         insert_before[rows[i + 1][0]] = rows[i][1]
     total = len(rows) + sum(count for _, count in rows[:-1])
-    return keep, insert_before, total, force_infer, static_rows, engine_route
+    return keep, insert_before, total, force_infer, static_rows, model_route
 
 
 def _compute_cam_jerks(models, raw_ys, w0, h0, scale_full):
@@ -1819,31 +1719,10 @@ def analyze_file(args):
     block_tile = (8, 8)
     scale = 4.0 if is_p010 else 1.0          # 10-bit → 8-bit 尺度
 
-    # 是否在同一趟 NVDEC 流中并跑 Benchmark 2 伪 60fps 鉴伪四通道（S1..S4）
-    out_forensics = (Path(args.dump_forensics)
-                     if getattr(args, 'dump_forensics', None) else None)
-    run_forensics = out_forensics is not None
-
-    # B2_gpu（3 级）与可选 S1..S4 共享 5 级金字塔：
-    # 1080p(y_ana) -> 960x540(L0) -> 480x270(L1/S4_L0) -> 240x135(L2/S4_L1) -> 120x67(S4_L2)
-    if run_forensics:
-        if width > 1920 or height > 1080:
-            sc_ana = min(1920.0 / float(width), 1080.0 / float(height))
-            w_ana = max(64, int(round(width * sc_ana)) & ~7)
-            h_ana = max(64, int(round(height * sc_ana)) & ~7)
-        else:
-            w_ana, h_ana = width, height
-        w0 = max(64, (w_ana // 2) & ~1)
-        h0 = max(36, (h_ana // 2) & ~1)
-        w1, h1 = max(32, w0 // 2), max(18, h0 // 2)
-        w2, h2 = max(16, w1 // 2), max(10, h1 // 2)
-        w3, h3 = max(16, w2 // 2), max(10, h2 // 2)
-    else:
-        w_ana = h_ana = w3 = h3 = 0
-        w0 = min(960, max(160, (width // 4) * 4))
-        h0 = min(540, max(92, (height // 4) * 4))
-        w1, h1 = w0 // 2, h0 // 2
-        w2, h2 = w1 // 2, h1 // 2
+    w0 = min(960, max(160, (width // 4) * 4))
+    h0 = min(540, max(92, (height // 4) * 4))
+    w1, h1 = w0 // 2, h0 // 2
+    w2, h2 = w1 // 2, h1 // 2
 
     b2_cols, b2_rows = 32, 18
     b2_n_pts = b2_cols * b2_rows
@@ -1857,8 +1736,7 @@ def analyze_file(args):
 
     print(f'Analyze: {width}x{height} {fps:g}fps {fmt} tiles={grid_tile[0]}x{grid_tile[1]} '
           f'uv_step={step} uv_samples={uv_samples} '
-          f'b2={w0}x{h0}({b2_cols}x{b2_rows})'
-          + (f' forensics={w_ana}x{h_ana}(S1-S4)' if run_forensics else ''),
+          f'b2={w0}x{h0}({b2_cols}x{b2_rows})',
           flush=True)
 
     y_ref = cp.empty(width * height * item, dtype=cp.uint8)
@@ -1878,35 +1756,6 @@ def analyze_file(args):
     pts_dev = cp.empty(b2_n_pts * 5, dtype=cp.float32)
     model_dev = cp.empty(9, dtype=cp.float32)
 
-    # Benchmark 2 鉴伪 GPU 缓冲（仅 56 字节单行归约槽，不限视频总帧数）
-    lap_th_kernel = reduce_s123_kernel = pyrlk_ext_kernel = s4_p90_kernel = None
-    f_y_ring = f_lap_ring = f_th_ring = None
-    cur_l3 = prev_l3 = cur_s4_pts = prev_s4_pts = f_row_dev = None
-    n_pix_ana = red_blocks = 0
-    g_ana = g_l3 = (1, 1)
-    s4_cols, s4_rows = 64, 36
-    s4_n_pts = s4_cols * s4_rows
-    s4_min_grad = np.float32(1.5)
-    s4_max_fb = np.float32(20.0)
-    s4_min_spd = np.float32(0.5)
-    if run_forensics:
-        lap_th_kernel = module.get_function('fused_lap_tophat_f32')
-        reduce_s123_kernel = module.get_function('reduce_s1_s2_s3_f32')
-        pyrlk_ext_kernel = module.get_function('pyrlk_track_fb_ext')
-        s4_p90_kernel = module.get_function('compute_s4_sparse_accel_p90')
-        n_pix_ana = w_ana * h_ana
-        f_y_ring = [cp.empty(n_pix_ana, dtype=cp.float32) for _ in range(3)]
-        f_lap_ring = [cp.empty(n_pix_ana, dtype=cp.float32) for _ in range(3)]
-        f_th_ring = [cp.empty(n_pix_ana, dtype=cp.float32) for _ in range(3)]
-        cur_l3 = cp.empty(w3 * h3, dtype=cp.float32)
-        prev_l3 = cp.empty(w3 * h3, dtype=cp.float32)
-        cur_s4_pts = cp.empty(s4_n_pts * 6, dtype=cp.float32)
-        prev_s4_pts = cp.empty(s4_n_pts * 6, dtype=cp.float32)
-        f_row_dev = cp.empty(14, dtype=cp.float32)
-        g_ana = ((w_ana + 15) // 16, (h_ana + 15) // 16)
-        g_l3 = ((w3 + 15) // 16, (h3 + 15) // 16)
-        red_blocks = min(512, (n_pix_ana + 255) // 256)
-
     decoder = nvc.ThreadedDecoder(
         str(source), buffer_size=8, gpu_id=0, cuda_context=0,
         cuda_stream=int(stream_ptr), use_device_memory=True,
@@ -1915,7 +1764,6 @@ def analyze_file(args):
 
     rows_out: list[tuple[float, float, float, float, float, float]] = []
     models_out: list[np.ndarray] = []
-    forensics_rows: list[np.ndarray] = []
     index = 0
     prev_was_active = False
     started = time.perf_counter()
@@ -1936,34 +1784,17 @@ def analyze_file(args):
             uv_ptr, uv_pitch = int(uv_cai['data'][0]), int(uv_cai['strides'][0])
 
             reset_anchor = not have_ref
-            slot_cur = index % 3
             with ext_stream:
-                if run_forensics:
-                    y2l0_kernel(g_ana, (16, 16),
-                                (y_ptr, y_pitch, width, height,
-                                 f_y_ring[slot_cur], w_ana, h_ana))
-                    lap_th_kernel(g_ana, (16, 16),
-                                  (f_y_ring[slot_cur], f_lap_ring[slot_cur],
-                                   f_th_ring[slot_cur], w_ana, h_ana))
-                    down2_kernel(g_l0, (16, 16),
-                                 (f_y_ring[slot_cur], w_ana, h_ana, cur_p[0], w0, h0))
-                    down2_kernel(g_l1, (16, 16), (cur_p[0], w0, h0, cur_p[1], w1, h1))
-                    down2_kernel(g_l2, (16, 16), (cur_p[1], w1, h1, cur_p[2], w2, h2))
-                    down2_kernel(g_l3, (16, 16), (cur_p[2], w2, h2, cur_l3, w3, h3))
-                else:
-                    y2l0_kernel(g_l0, (16, 16),
-                                (y_ptr, y_pitch, width, height, cur_p[0], w0, h0))
-                    down2_kernel(g_l1, (16, 16), (cur_p[0], w0, h0, cur_p[1], w1, h1))
-                    down2_kernel(g_l2, (16, 16), (cur_p[1], w1, h1, cur_p[2], w2, h2))
+                y2l0_kernel(g_l0, (16, 16),
+                            (y_ptr, y_pitch, width, height, cur_p[0], w0, h0))
+                down2_kernel(g_l1, (16, 16), (cur_p[0], w0, h0, cur_p[1], w1, h1))
+                down2_kernel(g_l2, (16, 16), (cur_p[1], w1, h1, cur_p[2], w2, h2))
 
             if have_ref:
                 check(rt.cudaMemsetAsync(int(stats_buf.data.ptr), 0, 64, stream_ptr),
                       'memset stats')
                 check(rt.cudaMemsetAsync(int(uv_acc.data.ptr), 0, 8, stream_ptr),
                       'memset uv acc')
-                if run_forensics and index >= 2:
-                    check(rt.cudaMemsetAsync(int(f_row_dev.data.ptr), 0, 56, stream_ptr),
-                          'memset forensics row')
                 with ext_stream:
                     tile_kernel(grid_tile, block_tile,
                                 (y_ptr, y_pitch,
@@ -1984,29 +1815,6 @@ def analyze_file(args):
                     ransac_kernel((1,), (256,),
                                   (pts_dev, b2_n_pts, w0, h0,
                                    b2_scale, b2_inlier_thr, model_dev))
-                    if run_forensics:
-                        pyrlk_ext_kernel(
-                            (s4_n_pts,), (256,),
-                            (prev_p[1], cur_p[1], w1, h1,
-                             prev_p[2], cur_p[2], w2, h2,
-                             prev_l3, cur_l3, w3, h3,
-                             s4_cols, s4_rows, s4_min_grad, s4_max_fb,
-                             cur_s4_pts))
-                        if index >= 2:
-                            sp = (index - 2) % 3
-                            sc = (index - 1) % 3
-                            sn = slot_cur
-                            reduce_s123_kernel(
-                                (red_blocks,), (256,),
-                                (f_y_ring[sp], f_y_ring[sc], f_y_ring[sn],
-                                 f_lap_ring[sp], f_lap_ring[sc], f_lap_ring[sn],
-                                 f_th_ring[sp], f_th_ring[sc], f_th_ring[sn],
-                                 n_pix_ana, f_row_dev))
-                            s4_p90_kernel(
-                                (1,), (256,),
-                                (prev_s4_pts, cur_s4_pts,
-                                 s4_cols, s4_rows, w1, h1,
-                                 s4_min_spd, int(f_row_dev.data.ptr) + 13 * 4))
                 check(rt.cudaStreamSynchronize(stream_ptr), 'analyze sync')
                 st = stats_buf.get()
                 pix = max(1, int(st[7].item()))
@@ -2023,8 +1831,6 @@ def analyze_file(args):
                 chroma_v = float(uv_acc.get()[0].item()) / uv_samples / scale
                 rows_out.append((raw_y, chroma_v, box_y, peak_tile, signed_y, anchor_peak))
                 models_out.append(model_dev.get().copy())
-                if run_forensics and index >= 2:
-                    forensics_rows.append(f_row_dev.get().copy())
                 # 当画面出现明显运动、显著局部变化、相对锚点漂移达上限，
                 # 或刚从活跃段进入安静段时刷新锚点，避免静止段背着上一帧渐变的残余差
                 cur_active = (raw_y >= 0.25 or peak_tile >= 2.0)
@@ -2051,10 +1857,6 @@ def analyze_file(args):
                 rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice, stream_ptr),
                 'update uv ref')
             prev_p, cur_p = cur_p, prev_p
-            if run_forensics:
-                prev_l3, cur_l3 = cur_l3, prev_l3
-                if have_ref:
-                    prev_s4_pts, cur_s4_pts = cur_s4_pts, prev_s4_pts
             have_ref = True
             index += 1
             if args.progress and index % 120 == 0:
@@ -2084,65 +1886,11 @@ def analyze_file(args):
                     f'{i + 1},{ry:.6f},{cv:.6f},{by:.6f},{pt:.6f},{sy:.6f},{ap:.6f},'
                     f'{flow_res:.5f},{cam_mag:.5f},{cj:.5f},{flow_valid},{flow_p98:.5f}\n')
 
-    if out_forensics is not None and index > 0:
-        n_pix_f = float(max(1, n_pix_ana))
-        s1_arr = [0.0] * index
-        s2_arr = [0.0] * index
-        s3_raw = [0.0] * index
-        s3_arr = [0.0] * index
-        s4_acc = [0.0] * index
-        s4_arr = [0.0] * index
-        mot_arr = [0.0] * index
-        for k, row in enumerate(forensics_rows):
-            t = k + 1
-            if t >= index - 1:
-                break
-            mot_n = float(row[0])
-            mot_arr[t] = mot_n / n_pix_f
-            if mot_n >= 256.0:
-                lp = float(row[1]) / mot_n
-                lc = float(row[2]) / mot_n
-                ln = float(row[3]) / mot_n
-                l_ref = 0.5 * (lp + ln)
-                s1_arr[t] = (l_ref - lc) / max(l_ref, 1.0)
-
-                p_cnt = float(row[4])
-                if p_cnt >= 64.0:
-                    ep = float(row[5]) / p_cnt
-                    ec = float(row[6]) / p_cnt
-                    en = float(row[7]) / p_cnt
-                    e_ref = 0.5 * (ep + en)
-                    s2_arr[t] = (min(ep, en) - ec) / max(e_ref, 1.0)
-                else:
-                    ep = float(row[8]) / mot_n
-                    ec = float(row[9]) / mot_n
-                    en = float(row[10]) / mot_n
-                    e_ref = 0.5 * (ep + en)
-                    s2_arr[t] = (e_ref - ec) / max(e_ref, 1.0)
-
-                big_n = float(row[11])
-                if big_n >= 128.0:
-                    s3_raw[t] = float(row[12]) / big_n
-            s4_acc[t] = float(row[13])
-        for t in range(2, index - 2):
-            s3_arr[t] = s3_raw[t] - 0.5 * (s3_raw[t - 1] + s3_raw[t + 1])
-            s4_arr[t] = 0.5 * (s4_acc[t - 1] + s4_acc[t + 1]) - s4_acc[t]
-
-        out_forensics.parent.mkdir(parents=True, exist_ok=True)
-        with out_forensics.open('w', encoding='utf-8', newline='') as handle:
-            handle.write('Frame,S1,S2,S3,S4,MotFrac\n')
-            for t in range(index):
-                handle.write(
-                    f'{t},{s1_arr[t]:.6f},{s2_arr[t]:.6f},{s3_arr[t]:.6f},'
-                    f'{s4_arr[t]:.6f},{mot_arr[t]:.6f}\n')
-
     gaps = len(rows_out)
     print(f'Analyze done: {gaps} gaps from {index} frames in {elapsed:.2f}s '
           f'({index / max(elapsed, 1e-6):.0f} fps)', flush=True)
     if out is not None:
         print(f'Analyze csv: {out}', flush=True)
-    if out_forensics is not None:
-        print(f'Forensics csv: {out_forensics}', flush=True)
     return 0
 
 
@@ -2152,14 +1900,6 @@ def main():
     parser.add_argument('--output', type=Path, required=False,
                         help='输出 mp4；--analyze-only 时不需要')
     parser.add_argument('--model', choices=ALL_MODELS, default='4.22_lite')
-    parser.add_argument('--hybrid-rife', choices=tuple(MODEL_FILES), default='4.22_lite',
-                        help='混合路由模式下的主力 RIFE 模型（默认 4.22_lite）')
-    parser.add_argument('--hybrid-gimm', choices=('fast', 'quality'), default='fast',
-                        help='混合路由模式下的大位移兜底 GIMM 档位（默认 fast 480x272）')
-    parser.add_argument('--hybrid-flow-thr', type=float, default=0.036,
-                        help='混合路由大位移触发阈值（光流 p98 占短边比例，默认 0.036）')
-    parser.add_argument('--hybrid-pad', type=int, default=1,
-                        help='混合路由同镜头时序迟滞半径（默认 ±1 帧）')
     parser.add_argument('--engine', type=Path,
                         help='Existing TensorRT engine with 1x11xHp x W input')
     parser.add_argument('--max-frames', type=int)
@@ -2172,8 +1912,6 @@ def main():
                         help='只算帧间差（Y 与 UV），不推理不编码')
     parser.add_argument('--dump-diffs', type=Path, default=None,
                         help='--analyze-only 时把逐间隙特征写到这个 CSV')
-    parser.add_argument('--dump-forensics', type=Path, default=None,
-                        help='--analyze-only 时同趟运行 GPU 伪 60fps 鉴伪（S1..S4）并写出逐帧 CSV')
     parser.add_argument('--encoder',
                         choices=('hevc_nvenc', 'av1_nvenc', 'libx265',
                                  'libsvtav1', 'libx264'),
@@ -2212,11 +1950,11 @@ def main():
     parser.add_argument('--drba-strength', type=float, default=1.0,
                         help='[DRBA] 强度 0~1.5：0=关闭（等于常数 timestep），'
                              '1=官方原值，>1 冻结更硬')
+    parser.add_argument('--rife-scale', type=str, default='auto',
+                        help='RIFE 光流缩放倍率：auto（<=2K 取 1.0，4K+ 取 0.5）或 0.25~1.0')
     parser.add_argument('--engine-mode', choices=('static', 'dynamic'),
-                        default='static',
-                        help='static=每个分辨率一份引擎（最快）；'
-                             'dynamic=一个引擎覆盖所有分辨率（省构建，'
-                             '偏离 opt 分辨率慢 6~12%%）')
+                        default='dynamic',
+                        help='兼容旧参数（全动态拆分 FP16 引擎已默认跨分辨率复用）')
     parser.add_argument('--skip-static', type=float, default=0.0,
                         help='帧间差低于此值（8-bit 灰阶）的间隙不跑插值，'
                              '直接复制当前帧。帧数/节奏不变，只省算力。0=关闭。')

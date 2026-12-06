@@ -33,22 +33,10 @@ from .domain.policy import (
     detect_shake_protected,
     get_policy,
 )
-from .domain.forensics import (
-    DEFAULT_BAD_FRAME_THR,
-    ForensicsData,
-    ForensicsReport,
-    analyze_forensics,
-    build_repair_plan,
-)
-from .domain.hybrid_route import (
-    DEFAULT_FLOW_THR,
-    ENGINE_AUTO_VERIFY,
-    ENGINE_GIMM,
-    plan_hybrid_routes,
-)
 from .domain.rate_cap import (
     RateOverride,
     apply_rate_cap_and_overrides,
+    resolve_keep_models,
 )
 
 __all__ = ['Gap', 'RateOverride', 'Schedule', 'build', 'CHROMA_THR', 'main']
@@ -80,16 +68,8 @@ class Schedule:
     # 保留帧索引集合：该保留帧与上一保留帧之间属于已验证的「真静止段」，
     # 引擎直接复制而不跑 RIFE，避免跨静止段形变与纹理呼吸。
     static_keep: set[int] = field(default_factory=set)
-    # 混合路由预判（keep_frame_idx -> 0:在线复核 / 1:预标GIMM / 2:确认RIFE）
-    engine_route: dict[int, int] = field(default_factory=dict)
-    hybrid_gimm_gaps: int = 0
-    hybrid_rife_gaps: int = 0
-    hybrid_verify_gaps: int = 0
-    hybrid_active_gaps: int = 0
-    # Benchmark 2 伪 60fps 鉴伪报告与修复统计
-    forensics_report: ForensicsReport | None = None
-    repaired_frames: int = 0
-    repair_gimm_frames: int = 0
+    # 逐保留帧手动模型覆写（keep_frame_idx -> 模型名，空缺表示跟随全局 --model）
+    model_route: dict[int, str] = field(default_factory=dict)
 
     @property
     def total_frames(self) -> int:
@@ -103,22 +83,22 @@ class Schedule:
         return [(i, self.insert.get(i, 0)) for i in self.keep]
 
     def write_csv(self, path: Path) -> None:
-        """写 (KeepIndex, InsertAfter, Chroma, Static[, Engine])。
+        """写 (KeepIndex, InsertAfter, Chroma, Static[, Model])。
 
         * ``Chroma=1`` 表示"这一行与上一行之间存在被保护的细微真实变化
           （色度跳变 / 局部小图标 / 文字渐变）"，引擎必须真跑推理，不能被静止跳过吞掉；
         * ``Static=1`` 表示"这一行与上一行之间是已确认的真静止段（首尾帧内容相同）"，
           引擎直接零推理复制，既省算力又杜绝静止画面呼吸/形变；
-        * ``Engine``（可选第 5 列，混合路由时由引擎读取）：0=在线复核、1=GIMM 兜底、2=确认 RIFE。
+        * ``Model``（可选第 5 列，存在手动区间模型覆写时写出）：该间隙使用的模型名，空串表示跟随全局。
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = self.rows()
-        has_route = bool(self.engine_route)
+        has_model = bool(self.model_route)
         with path.open('w', newline='', encoding='utf-8') as handle:
             writer = csv.writer(handle)
             header = ['KeepIndex', 'InsertAfter', 'Chroma', 'Static']
-            if has_route:
-                header.append('Engine')
+            if has_model:
+                header.append('Model')
             writer.writerow(header)
             for pos, (index, count) in enumerate(rows):
                 force_flag = 0
@@ -130,9 +110,9 @@ class Schedule:
                     elif self.chroma_mask:
                         span = self.chroma_mask[prev_idx:index]
                         force_flag = 1 if any(span) else 0
-                row_out = [index, count, force_flag, static_flag]
-                if has_route:
-                    row_out.append(int(self.engine_route.get(index, ENGINE_AUTO_VERIFY)))
+                row_out: list[object] = [index, count, force_flag, static_flag]
+                if has_model:
+                    row_out.append(self.model_route.get(index, ''))
                 writer.writerow(row_out)
 
 
@@ -160,11 +140,6 @@ def build(diffs: list[float], *, fps: float, out_fps: float,
           shake_protect_thr: float = SHAKE_PROTECT_THR,
           fps_cap: float | None = None,
           overrides: list[RateOverride] | tuple[RateOverride, ...] = (),
-          hybrid_flow_thr: float = DEFAULT_FLOW_THR,
-          forensics: ForensicsData | None = None,
-          repair_mode: str | None = None,
-          repair_parity: str = 'auto',
-          repair_bad_thr: float = DEFAULT_BAD_FRAME_THR,
           ) -> Schedule:
     """把逐帧差分变成调度表。
 
@@ -172,7 +147,7 @@ def build(diffs: list[float], *, fps: float, out_fps: float,
     ``adaptive=True`` ：B0 + B2_gpu 双通道（滑窗节拍 + 局部相对 + 相机运动补偿 + 剧烈震屏保留）。
     ``fps_cap``       ：可选「源帧率上限」（与 DRBA 互斥），将有效帧率压在上限以内，
                         同时保留转场、真静止段与比上限更低的运动拍数（如一拍三/更多）。
-    ``overrides``     ：可选时间线手动区间覆写（原帧率 / 自动 / 指定上限 / 强制静止）。
+    ``overrides``     ：可选时间线手动区间覆写（跟随全局 / 原帧率 / 自动 / 指定上限 / 强制静止 + 可选补帧模型）。
     """
     ratio = timeline.rate_ratio(out_fps, fps)
     opts = Thresholds(
@@ -221,59 +196,28 @@ def build(diffs: list[float], *, fps: float, out_fps: float,
 
     forced_static = [False] * len(gaps)
     forced_native = [False] * len(gaps)
-    forced_gimm_frames: set[int] = set()
-    forensics_report: ForensicsReport | None = None
-    repaired_frames = 0
-    repair_gimm_frames = 0
 
-    if repair_mode in ('drop_parity', 'bad_only'):
-        base_static = classify_static_runs(hold_mask, cut_mask, protected_mask, gaps, opts)
-        rep = build_repair_plan(
-            forensics,
+    if fps_cap is not None or overrides:
+        hold_mask, forced_static, forced_native = apply_rate_cap_and_overrides(
             gaps,
+            source_fps=fps,
+            normal_hold=hold_mask,
             cut_mask=cut_mask,
-            base_static_mask=base_static,
-            strategy=repair_mode,
-            parity_mode=repair_parity,
-            bad_thr=repair_bad_thr,
-            flow_thr=hybrid_flow_thr,
+            protected_mask=protected_mask,
+            opts=opts,
+            policy=policy,
+            global_cap_fps=fps_cap,
             overrides=overrides,
+            spans=spans,
+            cam_moving=cam_mask,
+            shake_mask=shake_mask,
         )
-        hold_mask = rep.hold_mask
-        forced_static = rep.forced_static
-        forced_native = rep.forced_native
-        forced_gimm_frames = rep.forced_gimm_frames
-        repaired_frames = rep.repaired_frames
-        repair_gimm_frames = rep.gimm_targeted_frames
-        forensics_report = rep.report
+    static_mask = classify_static_runs(hold_mask, cut_mask, protected_mask, gaps, opts)
+    if any(forced_static) or any(forced_native):
         static_mask = [
             (True if fs else (False if fn else st))
-            for st, fs, fn in zip(base_static, forced_static, forced_native)
+            for st, fs, fn in zip(static_mask, forced_static, forced_native)
         ]
-    else:
-        if forensics is not None and forensics.valid():
-            forensics_report = analyze_forensics(forensics, cut_mask=cut_mask)
-        if fps_cap is not None or overrides:
-            hold_mask, forced_static, forced_native = apply_rate_cap_and_overrides(
-                gaps,
-                source_fps=fps,
-                normal_hold=hold_mask,
-                cut_mask=cut_mask,
-                protected_mask=protected_mask,
-                opts=opts,
-                policy=policy,
-                global_cap_fps=fps_cap,
-                overrides=overrides,
-                spans=spans,
-                cam_moving=cam_mask,
-                shake_mask=shake_mask,
-            )
-        static_mask = classify_static_runs(hold_mask, cut_mask, protected_mask, gaps, opts)
-        if any(forced_static) or any(forced_native):
-            static_mask = [
-                (True if fs else (False if fn else st))
-                for st, fs, fn in zip(static_mask, forced_static, forced_native)
-            ]
 
     schedule = Schedule(fps=fps, out_fps=out_fps, shots=spans)
     schedule.hold_mask = hold_mask
@@ -281,9 +225,6 @@ def build(diffs: list[float], *, fps: float, out_fps: float,
     schedule.protected_mask = protected_mask
     schedule.cut_mask = cut_mask
     schedule.cam_mask = cam_mask
-    schedule.forensics_report = forensics_report
-    schedule.repaired_frames = repaired_frames
-    schedule.repair_gimm_frames = repair_gimm_frames
     # 仅标记真正被震屏保护救回（原判重复但因剧烈震屏保留原 60fps）的间隙，避免把正常有效帧误标为震屏
     schedule.shake_mask = [
         rh and s and (not h)
@@ -348,21 +289,9 @@ def build(diffs: list[float], *, fps: float, out_fps: float,
     schedule.keep = keep
     if keep:
         schedule.insert[keep[-1]] = 0
-    if any(g.flow_p98 >= 0.0 for g in gaps) or forced_gimm_frames:
-        # 仅修烂帧模式下无需把 GIMM 扩展到相邻好帧（相邻好帧未丢弃，insert=0）
-        pad_r = 0 if repair_mode == 'bad_only' else 1
-        rplan = plan_hybrid_routes(
-            keep, gaps,
-            static_keep=schedule.static_keep,
-            forced_gimm_frames=forced_gimm_frames,
-            flow_thr=hybrid_flow_thr,
-            pad_radius=pad_r,
-        )
-        schedule.engine_route = dict(rplan.engine_by_keep)
-        schedule.hybrid_gimm_gaps = rplan.gimm_gaps
-        schedule.hybrid_rife_gaps = rplan.rife_confirmed_gaps
-        schedule.hybrid_verify_gaps = rplan.verify_gaps
-        schedule.hybrid_active_gaps = rplan.total_active_gaps
+    if overrides:
+        schedule.model_route = resolve_keep_models(
+            keep, overrides, frames, static_keep=schedule.static_keep)
     return schedule
 
 

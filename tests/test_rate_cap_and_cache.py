@@ -236,7 +236,10 @@ class AnalysisStoreTest(unittest.TestCase):
                 signed_diffs=[0.01, -0.01] * 5,
                 anchor_peaks=[15.0, 12.0] * 5,
             )
-            ov = [RateOverride(2, 6, 'native', None), RateOverride(7, 10, 'cap', 24.0)]
+            ov = [
+                RateOverride(2, 6, 'native', None, '4.26_heavy'),
+                RateOverride(7, 10, 'cap', 24.0, 'gimm_fast'),
+            ]
 
             meta = analysis_store.save_cache(
                 video, an, info=info, backend='engine',

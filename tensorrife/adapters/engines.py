@@ -39,6 +39,7 @@ from pathlib import Path
 
 from .. import config
 from . import gimm as gimm_adapter
+from . import rife as rife_adapter
 
 __all__ = ['BuildRecord', 'BuildPrediction', 'records', 'has_engine', 'predict',
            'parse_log']
@@ -115,8 +116,8 @@ def records(directory: Path | None = None) -> list[BuildRecord]:
         try:
             data = json.loads(stats.read_text(encoding='utf-8'))
             record = BuildRecord(
-                model=str(data['model']), height=int(data['height']),
-                width=int(data['width']), dynamic=bool(data['dynamic']),
+                model=str(data['model']), height=int(data.get('height', 0)),
+                width=int(data.get('width', 0)), dynamic=bool(data.get('dynamic', True)),
                 seconds=float(data['wall_seconds']), source='wall')
         except (OSError, ValueError, KeyError):
             continue
@@ -139,77 +140,74 @@ def records(directory: Path | None = None) -> list[BuildRecord]:
 
 
 def _rife_engine_path(rife_model: str, width: int, height: int,
-                      dynamic: bool = False, directory: Path | None = None) -> Path:
+                      dynamic: bool = False, directory: Path | None = None, *,
+                      modulo: int | None = None) -> Path:
+    mod = int(modulo) if modulo else config.MODEL_MODULO.get(rife_model, 64)
     if directory is not None:
-        modulo = config.MODEL_MODULO.get(rife_model, 64)
-        pw = (width + modulo - 1) // modulo * modulo
-        ph = (height + modulo - 1) // modulo * modulo
+        pw = (width + mod - 1) // mod * mod
+        ph = (height + mod - 1) // mod * mod
         name = (f'rife_{rife_model}_dyn.engine' if dynamic
                 else f'rife_{rife_model}_{pw}x{ph}.engine')
         return Path(directory) / name
-    return config.engine_file(rife_model, width, height, dynamic)
+    return config.engine_file(rife_model, width, height, dynamic, modulo=mod)
 
 
-def has_engine(model: str, width: int, height: int, dynamic: bool = False,
+def _distinct_models(model: str, extra_models: tuple[str, ...] | list[str] = ()) -> list[str]:
+    out: list[str] = []
+    for m in (model, *extra_models):
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def has_engine(model: str, width: int, height: int, dynamic: bool = True,
                directory: Path | None = None, *,
-               hybrid_rife: str = '4.22_lite',
-               hybrid_gimm: str = 'fast') -> bool:
-    """引擎是否已经缓存（命中就不需要构建；GIMM/混合路由校验全部所需子引擎）。"""
-    gimm_prof = config.gimm_profile_for(model, hybrid_gimm)
-    rife_model = config.rife_backbone_for(model, hybrid_rife)
-    if gimm_prof is not None:
-        eff_prof = gimm_adapter.effective_profile(gimm_prof, width, height)
-        if not gimm_adapter.engines_ready(eff_prof, directory):
-            return False
-    if rife_model is not None:
-        path = _rife_engine_path(rife_model, width, height, dynamic, directory)
-        if not (path.is_file() and path.stat().st_size > 1024):
-            return False
-    return (gimm_prof is not None) or (rife_model is not None)
+               extra_models: tuple[str, ...] | list[str] = ()) -> bool:
+    """引擎是否已经缓存（命中就不需要构建；校验全局与手动区间涉及的全部动态子引擎）。"""
+    del dynamic
+    models = _distinct_models(model, extra_models)
+    if not models:
+        return False
+    checked_any = False
+    for m in models:
+        gimm_prof = config.gimm_profile_for(m)
+        rife_model = config.rife_backbone_for(m)
+        if gimm_prof is not None:
+            checked_any = True
+            eff_prof = gimm_adapter.effective_profile(gimm_prof, width, height)
+            if not gimm_adapter.engines_ready(eff_prof, directory):
+                return False
+        if rife_model is not None:
+            checked_any = True
+            if not rife_adapter.engines_ready(rife_model, directory):
+                return False
+    return checked_any
 
 
-def predict(model: str, width: int, height: int, dynamic: bool = False,
+def predict(model: str, width: int, height: int, dynamic: bool = True,
             directory: Path | None = None, *,
-            hybrid_rife: str = '4.22_lite',
-            hybrid_gimm: str = 'fast') -> BuildPrediction:
-    """这一次要不要构建、以及**如果知道**要多久。
+            extra_models: tuple[str, ...] | list[str] = ()) -> BuildPrediction:
+    """这一次要不要构建、以及缺失哪些动态子引擎。
 
-    只有两种情况给数字：已缓存（0 秒）、该形状有实测记录。
-    其它情况返回 ``None``——构建时间由 tactic 搜索主导，同像素不同形状能差 25%，
-    更大的形状反而更快（3840×2176 57.5 s vs 4096×2304 47.0 s），
-    拿别的形状内插/外推没有意义，宁可不给。
+    RIFE 与 GIMM 均已全面切换为双 Profile / O(N) 全动态 FP16 引擎组，
+    单个模型构建一次后跨任意分辨率与纵横比永久复用。
     """
-    if has_engine(model, width, height, dynamic, directory,
-                  hybrid_rife=hybrid_rife, hybrid_gimm=hybrid_gimm):
-        return BuildPrediction(0.0, True, '引擎已缓存（无需构建）')
+    if has_engine(model, width, height, dynamic, directory, extra_models=extra_models):
+        return BuildPrediction(0.0, True, '全动态引擎已缓存（跨分辨率复用，无需构建）')
 
-    gimm_prof = config.gimm_profile_for(model, hybrid_gimm)
-    rife_model = config.rife_backbone_for(model, hybrid_rife)
+    models = _distinct_models(model, extra_models)
     missing: list[str] = []
-    if rife_model is not None:
-        rpath = _rife_engine_path(rife_model, width, height, dynamic, directory)
-        if not (rpath.is_file() and rpath.stat().st_size > 1024):
-            missing.append(rpath.name)
-    if gimm_prof is not None:
-        eff_prof = gimm_adapter.effective_profile(gimm_prof, width, height)
-        missing.extend(gimm_adapter.missing_engines(eff_prof, directory))
-    if gimm_prof is not None:
+    for m in models:
+        rife_model = config.rife_backbone_for(m)
+        if rife_model is not None:
+            missing.extend(rife_adapter.missing_engines(rife_model, directory))
+        gimm_prof = config.gimm_profile_for(m)
+        if gimm_prof is not None:
+            eff_prof = gimm_adapter.effective_profile(gimm_prof, width, height)
+            missing.extend(gimm_adapter.missing_engines(eff_prof, directory))
+    if missing:
         return BuildPrediction(
             None, False,
-            '首次需准备引擎：' + '、'.join(missing) + '（构建一次后永久复用）')
+            '首次需准备全动态引擎：' + '、'.join(dict.fromkeys(missing)) + '（构建一次后跨分辨率永久复用）')
 
-    known = records(directory)
-    for record in known:
-        if (record.model == model and record.dynamic == dynamic
-                and record.height == height and record.width == width):
-            how = ('实际耗时' if record.source == 'wall'
-                   else 'trtexec 自报，实际约 +23 s')
-            return BuildPrediction(record.seconds, True,
-                                   f'{width}×{height} 有实测构建记录（{how}）')
-
-    # 不知道就说不不知道；把历史值当"事实"列出来，但绝不据此推算
-    same = sorted(r.seconds for r in known if r.model == model)
-    history = ('；该模型历史实测 ' + ' / '.join(f'{s:.0f}s' for s in same)
-               if same else '；该模型还没有任何构建记录')
-    return BuildPrediction(None, False,
-                           f'首次构建该形状，耗时未知{history}（不做外推）')
+    return BuildPrediction(None, False, f'未知模型 {model}：没有可用引擎缓存')

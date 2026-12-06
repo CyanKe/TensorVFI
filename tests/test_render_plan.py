@@ -104,9 +104,11 @@ class ModeTest(unittest.TestCase):
 
 
 class SwitchTest(unittest.TestCase):
-    def test_dynamic_engine_flag(self) -> None:
-        plan = render.plan_render(options(dynamic_engine=True))
-        self.assertEqual(value_of(plan.args, '--engine-mode'), 'dynamic')
+    def test_rife_scale_flag_emitted(self) -> None:
+        plan = render.plan_render(options(rife_scale='0.5'))
+        self.assertEqual(value_of(plan.args, '--rife-scale'), '0.5')
+        plan_auto = render.plan_render(options())
+        self.assertEqual(value_of(plan_auto.args, '--rife-scale'), 'auto')
 
     def test_skip_static_only_when_positive(self) -> None:
         self.assertNotIn('--skip-static', render.plan_render(options()).args)

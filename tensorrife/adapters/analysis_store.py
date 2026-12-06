@@ -18,7 +18,6 @@ import re
 from pathlib import Path
 
 from .. import config
-from ..domain.forensics import ForensicsData
 from ..domain.media_types import MediaInfo
 from ..domain.rate_cap import (
     RateOverride,
@@ -41,9 +40,7 @@ __all__ = [
     'cache_key',
     'meta_path',
     'diffs_path',
-    'forensics_path',
     'write_diffs_csv',
-    'write_forensics_csv',
     'save_cache',
     'save_overrides',
     'save_ui_boxes',
@@ -66,7 +63,6 @@ class CachedAnalysis:
     ui_boxes: list[UiBox] = field(default_factory=list)
     meta_file: Path | None = None
     diffs_file: Path | None = None
-    forensics_file: Path | None = None
 
 
 def _default_dir() -> Path:
@@ -97,27 +93,6 @@ def meta_path(source: str | Path, cache_dir: Path | None = None) -> Path:
 def diffs_path(source: str | Path, cache_dir: Path | None = None) -> Path:
     base = cache_dir if cache_dir is not None else _default_dir()
     return base / f'{cache_key(source)}.diffs.csv'
-
-
-def forensics_path(source: str | Path, cache_dir: Path | None = None) -> Path:
-    base = cache_dir if cache_dir is not None else _default_dir()
-    return base / f'{cache_key(source)}.forensics.csv'
-
-
-def write_forensics_csv(csv_path: Path, data: ForensicsData) -> None:
-    """把逐帧伪 60fps 鉴伪四通道信号落盘为 6 列 CSV。"""
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    n = data.n_frames
-    tmp = csv_path.with_suffix(csv_path.suffix + '.tmp')
-    lines = [analyze_engine.FORENSICS_HEADER]
-    for t in range(n):
-        lines.append(
-            f'{t},{data.s1_sharp[t]:.6f},{data.s2_part[t]:.6f},'
-            f'{data.s3_ghost[t]:.6f},{data.s4_linear_dip[t]:.6f},'
-            f'{data.mot_frac[t]:.6f}'
-        )
-    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    tmp.replace(csv_path)
 
 
 def _fingerprint(source: Path, info: MediaInfo | None = None) -> dict[str, object] | None:
@@ -218,10 +193,9 @@ def save_cache(
     overrides: list[RateOverride] | tuple[RateOverride, ...] = (),
     ui_boxes: list[UiBox] | tuple[UiBox, ...] = (),
     diffs_csv: Path | None = None,
-    forensics_csv: Path | None = None,
     cache_dir: Path | None = None,
 ) -> Path | None:
-    """保存源视频的分析 CSV、可选鉴伪 CSV 与 JSON 元数据（含源指纹与手动区间）。"""
+    """保存源视频的分析 CSV 与 JSON 元数据（含源指纹与手动区间）。"""
     src = Path(source)
     fp = _fingerprint(src, info)
     if fp is None or not analysis.diffs:
@@ -232,7 +206,6 @@ def save_cache(
         fp['frames'] = int(analysis.total_frames)
 
     d_path = diffs_path(src, cache_dir)
-    f_path = forensics_path(src, cache_dir)
     m_path = meta_path(src, cache_dir)
     # 若引擎已经把 CSV 直接写到 d_path 则复用，否则补写一份统一格式
     if diffs_csv is None or Path(diffs_csv).resolve() != d_path.resolve() or not d_path.is_file():
@@ -240,19 +213,6 @@ def save_cache(
             write_diffs_csv(d_path, analysis)
         except OSError:
             return None
-
-    forensics_name = ''
-    if analysis.forensics is not None and analysis.forensics.valid():
-        if (forensics_csv is None
-                or Path(forensics_csv).resolve() != f_path.resolve()
-                or not f_path.is_file()):
-            try:
-                write_forensics_csv(f_path, analysis.forensics)
-                forensics_name = f_path.name
-            except OSError:
-                forensics_name = ''
-        else:
-            forensics_name = f_path.name
 
     norm_ov = normalize_overrides(overrides, analysis.total_frames)
     has_rich = bool(analysis.box_diffs and len(analysis.box_diffs) == len(analysis.diffs))
@@ -263,13 +223,11 @@ def save_cache(
         'analysis': {
             'backend': str(backend or 'engine'),
             'diffs_file': d_path.name,
-            'forensics_file': forensics_name,
             'gaps': len(analysis.diffs),
             'total_frames': int(analysis.total_frames),
             'fps': round(float(analysis.fps), 6),
             'rich': has_rich,
             'flow': has_flow,
-            'forensics': bool(forensics_name),
         },
         'overrides': [override_to_dict(item) for item in norm_ov],
         'ui_boxes': [ui_box_to_dict(b) for b in normalize_ui_boxes(ui_boxes)],
@@ -397,14 +355,6 @@ def load_cache(
     fps = (float(info.fps) if info is not None and info.fps
            else float(saved_an.get('fps') or saved_src.get('fps') or 60.0))
     total_frames = len(ed.diffs) + 1
-    forensics_data = None
-    f_path: Path | None = None
-    f_name = str(saved_an.get('forensics_file') or '')
-    if f_name:
-        cand = m_path.parent / f_name
-        if cand.is_file():
-            f_path = cand
-            forensics_data = analyze_engine.read_forensics(f_path)
     analysis = Analysis(
         diffs=ed.diffs,
         fps=fps,
@@ -419,7 +369,6 @@ def load_cache(
         cam_jerk=ed.cam_jerk,
         flow_valid=ed.flow_valid,
         flow_p98=ed.flow_p98,
-        forensics=forensics_data,
     )
 
     raw_ov = data.get('overrides')
@@ -447,7 +396,6 @@ def load_cache(
         ui_boxes=norm_boxes,
         meta_file=m_path,
         diffs_file=d_path,
-        forensics_file=f_path,
     )
 
 

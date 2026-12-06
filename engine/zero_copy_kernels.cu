@@ -528,50 +528,6 @@ extern "C" __global__ void p010_y_to_l0_f32(
     y_to_l0_f32_impl<uint16_t, 6>(y_ptr, y_pitch, src_w, src_h, dst_l0, dst_w, dst_h, 0.25f);
 }
 
-template <typename T, int SHIFT>
-__device__ __forceinline__ void y_to_u8_impl(
-    const T* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
-    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h, float inv_scale) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= dst_w || y >= dst_h) return;
-
-    const float sx0 = ((float)x * (float)src_w) / (float)dst_w;
-    const float sx1 = ((float)(x + 1) * (float)src_w) / (float)dst_w;
-    const float sy0 = ((float)y * (float)src_h) / (float)dst_h;
-    const float sy1 = ((float)(y + 1) * (float)src_h) / (float)dst_h;
-    const int ix0 = max(0, (int)floorf(sx0));
-    const int ix1 = min(src_w, max(ix0 + 1, (int)ceilf(sx1)));
-    const int iy0 = max(0, (int)floorf(sy0));
-    const int iy1 = min(src_h, max(iy0 + 1, (int)ceilf(sy1)));
-
-    const int step_x = max(1, (ix1 - ix0) / 4);
-    const int step_y = max(1, (iy1 - iy0) / 4);
-    float sum = 0.0f;
-    int cnt = 0;
-    for (int yy = iy0; yy < iy1; yy += step_y) {
-        const T* row = y_ptr + (size_t)yy * (size_t)y_pitch;
-        for (int xx = ix0; xx < ix1; xx += step_x) {
-            sum += (float)(row[xx] >> SHIFT);
-            cnt++;
-        }
-    }
-    const float v = fminf(fmaxf((sum / (float)max(1, cnt)) * inv_scale + 0.5f, 0.0f), 255.0f);
-    dst_u8[y * dst_w + x] = (uint8_t)v;
-}
-
-extern "C" __global__ void nv12_y_to_u8(
-    const uint8_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
-    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h) {
-    y_to_u8_impl<uint8_t, 0>(y_ptr, y_pitch, src_w, src_h, dst_u8, dst_w, dst_h, 1.0f);
-}
-
-extern "C" __global__ void p010_y_to_u8(
-    const uint16_t* __restrict__ y_ptr, int y_pitch, int src_w, int src_h,
-    uint8_t* __restrict__ dst_u8, int dst_w, int dst_h) {
-    y_to_u8_impl<uint16_t, 6>(y_ptr, y_pitch, src_w, src_h, dst_u8, dst_w, dst_h, 0.25f);
-}
-
 extern "C" __global__ void pyr_down_2x_f32(
     const float* __restrict__ src, int sw, int sh,
     float* __restrict__ dst, int dw, int dh) {
@@ -1054,7 +1010,7 @@ extern "C" __global__ void softsplat_linear_accum_f32(
     if (!isfinite(fx) || !isfinite(fy)) return;
 
     const float m = tenMetric[idx];
-    if (!isfinite(m)) return;
+    if (!isfinite(m) || m == 0.0f) return;
 
     const int x0 = (int)floorf(fx);
     const int y0 = (int)floorf(fy);
@@ -1119,6 +1075,7 @@ extern "C" __global__ void bilinear_resize_rgb_f32(
     const int W_out
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (H_in <= 0 || W_in <= 0 || H_out <= 0 || W_out <= 0) return;
     const int HW_out = H_out * W_out;
     if (idx >= HW_out) return;
     const int oy = idx / W_out;
@@ -1149,276 +1106,292 @@ extern "C" __global__ void bilinear_resize_rgb_f32(
     }
 }
 
-// ============================================================================
-// Benchmark 2 伪 60fps 鉴伪与烂帧定位纯 GPU 零拷贝核函数（S1..S4）
-// 复用上面已验证的 nv12_y_to_l0_f32 / p010_y_to_l0_f32（元素步长，修正 10-bit 错位）
-// 与 pyr_down_2x_f32，共享同一趟 NVDEC 解码与 5 级金字塔。
-// ============================================================================
-
-extern "C" __global__ void fused_lap_tophat_f32(
-    const float* __restrict__ y_in,
-    float* __restrict__ lap_out,
-    float* __restrict__ th_out,
-    int W, int H) {
-    __shared__ float s_y[24][24];
-    __shared__ float s_er[20][20];
-    __shared__ float s_di[20][20];
-
-    const int tx = threadIdx.x;
-    const int ty = threadIdx.y;
-    const int tid = ty * 16 + tx;
-    const int bx = blockIdx.x * 16;
-    const int by = blockIdx.y * 16;
-
-    for (int i = tid; i < 576; i += 256) {
-        const int ly = i / 24;
-        const int lx = i % 24;
-        const int gx = min(max(bx + lx - 4, 0), W - 1);
-        const int gy = min(max(by + ly - 4, 0), H - 1);
-        s_y[ly][lx] = y_in[gy * W + gx];
-    }
-    __syncthreads();
-
-    for (int i = tid; i < 400; i += 256) {
-        const int ey = i / 20;
-        const int ex = i % 20;
-        const int cy = ey + 2;
-        const int cx = ex + 2;
-        float mn = 1e9f;
-        float mx = -1e9f;
-
-        #pragma unroll
-        for (int dy = -2; dy <= 2; ++dy) {
-            const int dx_lim = (dy == -2 || dy == 2) ? 1 : 2;
-            for (int dx = -dx_lim; dx <= dx_lim; ++dx) {
-                const float v = s_y[cy + dy][cx + dx];
-                mn = fminf(mn, v);
-                mx = fmaxf(mx, v);
-            }
-        }
-        s_er[ey][ex] = mn;
-        s_di[ey][ex] = mx;
-    }
-    __syncthreads();
-
-    const int gx = bx + tx;
-    const int gy = by + ty;
-    if (gx >= W || gy >= H) return;
-
-    const int sy = ty + 4;
-    const int sx = tx + 4;
-    const float vc = s_y[sy][sx];
-
-    const float lap = fabsf(2.0f * (s_y[sy - 1][sx] + s_y[sy + 1][sx]
-                                  + s_y[sy][sx - 1] + s_y[sy][sx + 1] - 4.0f * vc));
-
-    const int my = ty + 2;
-    const int mx = tx + 2;
-    float open_v = -1e9f;
-    float close_v = 1e9f;
-    #pragma unroll
-    for (int dy = -2; dy <= 2; ++dy) {
-        const int dx_lim = (dy == -2 || dy == 2) ? 1 : 2;
-        for (int dx = -dx_lim; dx <= dx_lim; ++dx) {
-            open_v = fmaxf(open_v, s_er[my + dy][mx + dx]);
-            close_v = fminf(close_v, s_di[my + dy][mx + dx]);
-        }
-    }
-    const float wth = fmaxf(0.0f, vc - open_v);
-    const float bth = fmaxf(0.0f, close_v - vc);
-    const int out_idx = gy * W + gx;
-    lap_out[out_idx] = lap;
-    th_out[out_idx] = fmaxf(wth, bth);
+// 3. gimm_fused_warp_{f16,f32}: 零中间张量融合 4×Resize + 2×GridSample(border) + 混合
+//    消除 GimmCombineDyn 中 ~750 MB/帧 的 4K 中间张量物化，原生支持任意 (H, W) × (H_ds, W_ds)
+__device__ __forceinline__ float _gimm_sample_ds(
+    const float* __restrict__ plane, int o00, int o10, int o01, int o11,
+    float b00, float b10, float b01, float b11) {
+    return b00 * plane[o00] + b10 * plane[o10] + b01 * plane[o01] + b11 * plane[o11];
 }
 
-extern "C" __global__ void reduce_s1_s2_s3_f32(
-    const float* __restrict__ yp, const float* __restrict__ yc, const float* __restrict__ yn,
-    const float* __restrict__ lp, const float* __restrict__ lc, const float* __restrict__ ln,
-    const float* __restrict__ tp, const float* __restrict__ tc, const float* __restrict__ tn,
-    int N_pix,
-    float* __restrict__ out_accum) {
-    float a[13];
+__device__ __forceinline__ void _gimm_sample_rgb_border(
+    const float* __restrict__ im, int H, int W, int HW,
+    float px, float py, float& r, float& g, float& b) {
+    px = fminf(fmaxf(px, 0.0f), (float)(W - 1));
+    py = fminf(fmaxf(py, 0.0f), (float)(H - 1));
+    const int x0 = (int)floorf(px);
+    const int y0 = (int)floorf(py);
+    const int x1 = min(x0 + 1, W - 1);
+    const int y1 = min(y0 + 1, H - 1);
+    const float wx = px - (float)x0;
+    const float wy = py - (float)y0;
+    const float w00 = (1.0f - wy) * (1.0f - wx);
+    const float w10 = (1.0f - wy) * wx;
+    const float w01 = wy * (1.0f - wx);
+    const float w11 = wy * wx;
+    const int o00 = y0 * W + x0;
+    const int o10 = y0 * W + x1;
+    const int o01 = y1 * W + x0;
+    const int o11 = y1 * W + x1;
+    const float* p0 = im;
+    const float* p1 = im + HW;
+    const float* p2 = im + 2 * HW;
+    r = 2.0f * (w00 * p0[o00] + w10 * p0[o10] + w01 * p0[o01] + w11 * p0[o11]) - 1.0f;
+    g = 2.0f * (w00 * p1[o00] + w10 * p1[o10] + w01 * p1[o01] + w11 * p1[o11]) - 1.0f;
+    b = 2.0f * (w00 * p2[o00] + w10 * p2[o10] + w01 * p2[o01] + w11 * p2[o11]) - 1.0f;
+}
+
+template <typename OutT>
+__device__ __forceinline__ OutT _gimm_cast_out(float v);
+template <> __device__ __forceinline__ float _gimm_cast_out<float>(float v) { return v; }
+template <> __device__ __forceinline__ uint16_t _gimm_cast_out<uint16_t>(float v) {
+    uint16_t h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+    return h;
+}
+
+template <typename OutT>
+__device__ __forceinline__ void gimm_fused_warp_impl(
+    const float* __restrict__ im0_full,
+    const float* __restrict__ im1_full,
+    const float* __restrict__ flow0_3,
+    const float* __restrict__ flow1_3,
+    const float* __restrict__ mask_3,
+    const float* __restrict__ img_res,
+    OutT* __restrict__ warps_out,
+    const int H, const int W,
+    const int H_ds, const int W_ds) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H || H_ds <= 0 || W_ds <= 0) return;
+
+    const float scale_x = (float)W / (float)W_ds;
+    const float scale_y = (float)H / (float)H_ds;
+    float sx = ((float)x + 0.5f) * ((float)W_ds / (float)W) - 0.5f;
+    float sy = ((float)y + 0.5f) * ((float)H_ds / (float)H) - 0.5f;
+    sx = fminf(fmaxf(sx, 0.0f), (float)(W_ds - 1));
+    sy = fminf(fmaxf(sy, 0.0f), (float)(H_ds - 1));
+    const int x0 = (int)floorf(sx);
+    const int y0 = (int)floorf(sy);
+    const int x1 = min(x0 + 1, W_ds - 1);
+    const int y1 = min(y0 + 1, H_ds - 1);
+    const float wx = sx - (float)x0;
+    const float wy = sy - (float)y0;
+    const float b00 = (1.0f - wy) * (1.0f - wx);
+    const float b10 = (1.0f - wy) * wx;
+    const float b01 = wy * (1.0f - wx);
+    const float b11 = wy * wx;
+    const int o00 = y0 * W_ds + x0;
+    const int o10 = y0 * W_ds + x1;
+    const int o01 = y1 * W_ds + x0;
+    const int o11 = y1 * W_ds + x1;
+    const int HW_ds = H_ds * W_ds;
+    const int HW = H * W;
+    const int idx = y * W + x;
+
     #pragma unroll
-    for (int k = 0; k < 13; ++k) a[k] = 0.0f;
+    for (int br = 0; br < 3; ++br) {
+        const float f0x = _gimm_sample_ds(flow0_3 + (br * 2 + 0) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float f0y = _gimm_sample_ds(flow0_3 + (br * 2 + 1) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float f1x = _gimm_sample_ds(flow1_3 + (br * 2 + 0) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float f1y = _gimm_sample_ds(flow1_3 + (br * 2 + 1) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float m   = _gimm_sample_ds(mask_3  + br * HW_ds,           o00, o10, o01, o11, b00, b10, b01, b11);
+        const float r0  = _gimm_sample_ds(img_res + (br * 3 + 0) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float r1  = _gimm_sample_ds(img_res + (br * 3 + 1) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
+        const float r2  = _gimm_sample_ds(img_res + (br * 3 + 2) * HW_ds, o00, o10, o01, o11, b00, b10, b01, b11);
 
-    const int stride = gridDim.x * blockDim.x;
-    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < N_pix; idx += stride) {
-        const float vp = yp[idx];
-        const float vn = yn[idx];
-        const float two_diff = fabsf(vn - vp);
-        if (two_diff >= 8.0f) {
-            a[0] += 1.0f;
-            a[1] += lp[idx];
-            a[2] += lc[idx];
-            a[3] += ln[idx];
+        float i0r, i0g, i0b, i1r, i1g, i1b;
+        _gimm_sample_rgb_border(im0_full, H, W, HW, (float)x + f0x * scale_x, (float)y + f0y * scale_y, i0r, i0g, i0b);
+        _gimm_sample_rgb_border(im1_full, H, W, HW, (float)x + f1x * scale_x, (float)y + f1y * scale_y, i1r, i1g, i1b);
 
-            const float vtp = tp[idx];
-            const float vtc = tc[idx];
-            const float vtn = tn[idx];
-            a[8] += vtp;
-            a[9] += vtc;
-            a[10] += vtn;
-
-            if (vtp >= 10.0f || vtc >= 10.0f || vtn >= 10.0f) {
-                a[4] += 1.0f;
-                a[5] += vtp;
-                a[6] += vtc;
-                a[7] += vtn;
-            }
-
-            if (two_diff >= 18.0f) {
-                const float vc = yc[idx];
-                const float mid_err = fabsf(vc - 0.5f * (vp + vn));
-                float bsim = 1.0f - 2.0f * mid_err / fmaxf(two_diff, 1.0f);
-                bsim = fminf(fmaxf(bsim, 0.0f), 1.0f);
-                a[11] += 1.0f;
-                a[12] += bsim;
-            }
-        }
+        const float om = 1.0f - m;
+        warps_out[(br * 3 + 0) * HW + idx] = _gimm_cast_out<OutT>(m * i0r + om * i1r + r0);
+        warps_out[(br * 3 + 1) * HW + idx] = _gimm_cast_out<OutT>(m * i0g + om * i1g + r1);
+        warps_out[(br * 3 + 2) * HW + idx] = _gimm_cast_out<OutT>(m * i0b + om * i1b + r2);
     }
+}
 
-    __shared__ float smem[13][8];
+extern "C" __global__ void gimm_fused_warp_f32(
+    const float* __restrict__ im0_full, const float* __restrict__ im1_full,
+    const float* __restrict__ flow0_3, const float* __restrict__ flow1_3,
+    const float* __restrict__ mask_3, const float* __restrict__ img_res,
+    float* __restrict__ warps_out, int H, int W, int H_ds, int W_ds) {
+    gimm_fused_warp_impl<float>(im0_full, im1_full, flow0_3, flow1_3, mask_3, img_res,
+                                warps_out, H, W, H_ds, W_ds);
+}
+
+extern "C" __global__ void gimm_fused_warp_f16(
+    const float* __restrict__ im0_full, const float* __restrict__ im1_full,
+    const float* __restrict__ flow0_3, const float* __restrict__ flow1_3,
+    const float* __restrict__ mask_3, const float* __restrict__ img_res,
+    uint16_t* __restrict__ warps_out, int H, int W, int H_ds, int W_ds) {
+    gimm_fused_warp_impl<uint16_t>(im0_full, im1_full, flow0_3, flow1_3, mask_3, img_res,
+                                   warps_out, H, W, H_ds, W_ds);
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_ptx(float v) {
+    uint16_t h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+    return h;
+}
+
+__device__ __forceinline__ float f16_to_f32_ptx(uint16_t h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+// 4. chw_to_hwc_f16 & pyr_avgpool2x_hwc_f16: 为 O(N) 局部相关提供 128-bit uint4 连续访存 FP16 金字塔
+extern "C" __global__ void chw_to_hwc_f16(
+    const float* __restrict__ src, uint16_t* __restrict__ dst,
+    int C, int H, int W) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int c = blockIdx.z;
+    if (x >= W || y >= H || c >= C) return;
+    const int HW = H * W;
+    dst[((size_t)y * W + x) * C + c] = f32_to_f16_ptx(src[(size_t)c * HW + y * W + x]);
+}
+
+extern "C" __global__ void pyr_avgpool2x_hwc_f16(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst,
+    int C, int H, int W) {
+    const int dw = W >> 1;
+    const int dh = H >> 1;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ox = blockIdx.y;
+    const int oy = blockIdx.z;
+    if (c >= C || ox >= dw || oy >= dh) return;
+    const int sy = oy << 1;
+    const int sx = ox << 1;
+    const float a = f16_to_f32_ptx(src[((size_t)sy * W + sx) * C + c]);
+    const float b = f16_to_f32_ptx(src[((size_t)sy * W + sx + 1) * C + c]);
+    const float e = f16_to_f32_ptx(src[((size_t)(sy + 1) * W + sx) * C + c]);
+    const float d = f16_to_f32_ptx(src[((size_t)(sy + 1) * W + sx + 1) * C + c]);
+    dst[((size_t)oy * dw + ox) * C + c] = f32_to_f16_ptx(0.25f * (a + b + e + d));
+}
+
+// 5. corr_lookup_4lvl_f16: 严格等价于 GridSample(AvgPool2d^l(f0^T @ f1), q + delta) 的 O(N) 按需局部相关核
+//    HWC FP16 + 128-bit uint4 (8 half/lane, C=256 恰好 32 lane 一次加载完，零内层循环，FP32 累加)
+//    支持单次发射 1 方向 (grid.z=1) 或双向 (grid.z=2: dir0=f0->f1, dir1=f1->f0)
+//    Grid: (wd, ht, n_dirs), Block: (256,) (8 warps)
+extern "C" __global__ void corr_lookup_4lvl_f16(
+    const uint16_t* __restrict__ f0_l0,
+    const uint16_t* __restrict__ f0_l1,
+    const uint16_t* __restrict__ f0_l2,
+    const uint16_t* __restrict__ f0_l3,
+    const uint16_t* __restrict__ f1_l0,
+    const uint16_t* __restrict__ f1_l1,
+    const uint16_t* __restrict__ f1_l2,
+    const uint16_t* __restrict__ f1_l3,
+    const float* __restrict__ flow0,      // [2, ht, wd] for dir 0 (f0 -> f1)
+    const float* __restrict__ flow1,      // [2, ht, wd] for dir 1 (f1 -> f0), nullable if grid.z==1
+    float* __restrict__ out_corr0,        // [324, ht, wd]
+    float* __restrict__ out_corr1,        // [324, ht, wd], nullable if grid.z==1
+    int C, int ht, int wd,
+    float flow_scale0,
+    float flow_scale1,
+    float dot_scale)
+{
+    const int x = blockIdx.x;
+    const int y = blockIdx.y;
+    const int dir = blockIdx.z;
     const int tid = threadIdx.x;
+    if (x >= wd || y >= ht) return;
+    const int HW = ht * wd;
+    const int p_idx = y * wd + x;
+    const int C8 = C >> 3;  // 32 for C=256
+
+    const uint16_t* q_base = (dir == 0) ? f0_l0 : f1_l0;
+    const uint16_t* pyr[4] = {
+        (dir == 0) ? f1_l0 : f0_l0,
+        (dir == 0) ? f1_l1 : f0_l1,
+        (dir == 0) ? f1_l2 : f0_l2,
+        (dir == 0) ? f1_l3 : f0_l3,
+    };
+    const float* fl = (dir == 0) ? flow0 : flow1;
+    const float fs = (dir == 0) ? flow_scale0 : flow_scale1;
+    float* out_corr = (dir == 0) ? out_corr0 : out_corr1;
+
+    const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int warp = tid >> 5;
 
-    #pragma unroll
-    for (int k = 0; k < 13; ++k) {
-        float v = a[k];
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(0xffffffff, v, off);
-        }
-        if (lane == 0) smem[k][warp] = v;
+    // Each lane keeps its 8 query channels in registers (no shared mem needed for f0!)
+    float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f, q4 = 0.f, q5 = 0.f, q6 = 0.f, q7 = 0.f;
+    if (lane < C8) {
+        const uint4 vq = (reinterpret_cast<const uint4*>(q_base) + (size_t)p_idx * C8)[lane];
+        q0 = f16_to_f32_ptx((uint16_t)(vq.x & 0xffffu));
+        q1 = f16_to_f32_ptx((uint16_t)(vq.x >> 16));
+        q2 = f16_to_f32_ptx((uint16_t)(vq.y & 0xffffu));
+        q3 = f16_to_f32_ptx((uint16_t)(vq.y >> 16));
+        q4 = f16_to_f32_ptx((uint16_t)(vq.z & 0xffffu));
+        q5 = f16_to_f32_ptx((uint16_t)(vq.z >> 16));
+        q6 = f16_to_f32_ptx((uint16_t)(vq.w & 0xffffu));
+        q7 = f16_to_f32_ptx((uint16_t)(vq.w >> 16));
     }
-    __syncthreads();
 
-    if (tid < 13) {
-        float total = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) total += smem[tid][w];
-        if (total != 0.0f) {
-            atomicAdd(&out_accum[tid], total);
-        }
-    }
-}
+    __shared__ float s_dot[100];
+    const float cx = (float)x + fl[p_idx] * fs;
+    const float cy = (float)y + fl[HW + p_idx] * fs;
 
-// 64x36 高密 GPU PyrLK（保留高 FB 误差不截断，供 S4 鉴伪二阶加速度 + FB 异常检出）
-// pts_out[pid * 6 + {0:px, 1:py, 2:qx, 3:qy, 4:ok, 5:fb_err}]
-extern "C" __global__ void pyrlk_track_fb_ext(
-    const float* __restrict__ p0, const float* __restrict__ c0, int w0, int h0,
-    const float* __restrict__ p1, const float* __restrict__ c1, int w1, int h1,
-    const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
-    int cols, int rows, float min_grad, float max_fb,
-    float* __restrict__ pts_out) {
-    pyrlk_track_fb_impl<true>(p0, c0, w0, h0, p1, c1, w1, h1, p2, c2, w2, h2,
-                              cols, rows, min_grad, max_fb, pts_out);
-}
+    int wls[4] = {wd, wd >> 1, wd >> 2, wd >> 3};
+    int hls[4] = {ht, ht >> 1, ht >> 2, ht >> 3};
 
-extern "C" __global__ void compute_s4_sparse_accel_p90(
-    const float* __restrict__ pts_prev,
-    const float* __restrict__ pts_next,
-    int cols, int rows, int w0, int h0,
-    float min_spd,
-    float* __restrict__ out_s4_slot) {
-    const int tid = threadIdx.x;
-    const int n_pts = cols * rows;
+    for (int lvl = 0; lvl < 4; ++lvl) {
+        const float inv_s = 1.0f / (float)(1 << lvl);
+        const float qx = cx * inv_s;
+        const float qy = cy * inv_s;
+        const int ix0 = (int)floorf(qx) - 4;
+        const int iy0 = (int)floorf(qy) - 4;
+        const float wx = qx - floorf(qx);
+        const float wy = qy - floorf(qy);
+        const int wl = wls[lvl];
+        const int hl = hls[lvl];
+        const uint4* f1_8 = reinterpret_cast<const uint4*>(pyr[lvl]);
 
-    __shared__ int h_acc[256];
-    __shared__ int h_fb[256];
-    __shared__ int s_cnt;
-
-    h_acc[tid] = 0;
-    h_fb[tid] = 0;
-    if (tid == 0) s_cnt = 0;
-    __syncthreads();
-
-    const float x_min = 0.06f * (float)(w0 - 1);
-    const float y_min = 0.06f * (float)(h0 - 1);
-    const float x_step = (0.88f * (float)(w0 - 1)) / (float)max(1, cols - 1);
-    const float y_step = (0.88f * (float)(h0 - 1)) / (float)max(1, rows - 1);
-
-    for (int pid = tid; pid < n_pts; pid += blockDim.x) {
-        if (pts_prev[pid * 6 + 4] < 0.5f) continue;
-
-        const float px = pts_prev[pid * 6 + 0];
-        const float py = pts_prev[pid * 6 + 1];
-        const float qx = pts_prev[pid * 6 + 2];
-        const float qy = pts_prev[pid * 6 + 3];
-        const float up = qx - px;
-        const float vp = qy - py;
-        const float fbp = pts_prev[pid * 6 + 5];
-
-        const float fc = (qx - x_min) / x_step;
-        const float fr = (qy - y_min) / y_step;
-        const int c0 = (int)floorf(fc);
-        const int r0 = (int)floorf(fr);
-        if (c0 < 0 || c0 >= cols - 1 || r0 < 0 || r0 >= rows - 1) continue;
-
-        const float wc = fc - (float)c0;
-        const float wr = fr - (float)r0;
-
-        const int ids[4] = {
-            r0 * cols + c0,
-            r0 * cols + (c0 + 1),
-            (r0 + 1) * cols + c0,
-            (r0 + 1) * cols + (c0 + 1)
-        };
-        const float ws[4] = {
-            (1.0f - wc) * (1.0f - wr),
-            wc * (1.0f - wr),
-            (1.0f - wc) * wr,
-            wc * wr
-        };
-
-        float un = 0.0f, vn = 0.0f, fbn = 0.0f, wsum = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int j = ids[k];
-            if (pts_next[j * 6 + 4] > 0.5f) {
-                const float w = ws[k];
-                un += w * (pts_next[j * 6 + 2] - pts_next[j * 6 + 0]);
-                vn += w * (pts_next[j * 6 + 3] - pts_next[j * 6 + 1]);
-                fbn += w * pts_next[j * 6 + 5];
-                wsum += w;
+        for (int idx100 = warp_id; idx100 < 100; idx100 += 8) {
+            const int a = idx100 / 10;
+            const int b = idx100 % 10;
+            const int sy = iy0 + a;
+            const int sx = ix0 + b;
+            float acc = 0.0f;
+            if (sx >= 0 && sx < wl && sy >= 0 && sy < hl) {
+                if (lane < C8) {
+                    const uint4 vk = (f1_8 + ((size_t)sy * wl + sx) * C8)[lane];
+                    acc += q0 * f16_to_f32_ptx((uint16_t)(vk.x & 0xffffu));
+                    acc += q1 * f16_to_f32_ptx((uint16_t)(vk.x >> 16));
+                    acc += q2 * f16_to_f32_ptx((uint16_t)(vk.y & 0xffffu));
+                    acc += q3 * f16_to_f32_ptx((uint16_t)(vk.y >> 16));
+                    acc += q4 * f16_to_f32_ptx((uint16_t)(vk.z & 0xffffu));
+                    acc += q5 * f16_to_f32_ptx((uint16_t)(vk.z >> 16));
+                    acc += q6 * f16_to_f32_ptx((uint16_t)(vk.w & 0xffffu));
+                    acc += q7 * f16_to_f32_ptx((uint16_t)(vk.w >> 16));
+                }
+                for (int off = 16; off > 0; off >>= 1) {
+                    acc += __shfl_down_sync(0xffffffff, acc, off);
+                }
+                acc *= dot_scale;
             }
+            if (lane == 0) s_dot[idx100] = acc;
         }
-        if (wsum < 0.25f) continue;
-        un /= wsum;
-        vn /= wsum;
-        fbn /= wsum;
+        __syncthreads();
 
-        const float spd = 0.5f * (hypotf(up, vp) + hypotf(un, vn));
-        if (spd < min_spd) continue;
-
-        const float acc_norm = fminf(hypotf(un - up, vn - vp) / (spd + 0.5f), 2.55f);
-        const float fb_norm = fminf((0.5f * (fbp + fbn)) / (spd + 0.5f), 2.55f);
-
-        const int ba = min(255, max(0, (int)(acc_norm * 100.0f + 0.5f)));
-        const int bf = min(255, max(0, (int)(fb_norm * 100.0f + 0.5f)));
-        atomicAdd(&h_acc[ba], 1);
-        atomicAdd(&h_fb[bf], 1);
-        atomicAdd(&s_cnt, 1);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        const int m = s_cnt;
-        if (m < 12) {
-            out_s4_slot[0] = 0.0f;
-            return;
+        if (tid < 81) {
+            // Match GIMM/RAFT torch.meshgrid(dy, dx, indexing="ij") -> delta[...,0]=dy (x-axis), delta[...,1]=dx (y-axis)
+            const int ix = tid / 9;
+            const int iy = tid % 9;
+            const float v00 = s_dot[iy * 10 + ix];
+            const float v10 = s_dot[iy * 10 + ix + 1];
+            const float v01 = s_dot[(iy + 1) * 10 + ix];
+            const float v11 = s_dot[(iy + 1) * 10 + ix + 1];
+            const float w00 = (1.0f - wy) * (1.0f - wx);
+            const float w10 = (1.0f - wy) * wx;
+            const float w01 = wy * (1.0f - wx);
+            const float w11 = wy * wx;
+            out_corr[(size_t)(lvl * 81 + tid) * HW + p_idx] =
+                w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
         }
-        const int target = (int)(0.88f * (float)(m - 1));
-        int cum_a = 0, cum_f = 0;
-        float qa = 0.0f, qf = 0.0f;
-        bool fa = false, ff = false;
-        for (int b = 0; b < 256; ++b) {
-            cum_a += h_acc[b];
-            if (!fa && cum_a > target) { qa = (float)b * 0.01f; fa = true; }
-            cum_f += h_fb[b];
-            if (!ff && cum_f > target) { qf = (float)b * 0.01f; ff = true; }
-            if (fa && ff) break;
-        }
-        out_s4_slot[0] = 0.6f * qa + 0.4f * qf;
+        __syncthreads();
     }
 }
 
@@ -1516,4 +1489,258 @@ extern "C" __global__ void ui_dilate_blend_rgb_f32(
     out_rgb[idx] = alpha * drop_rgb[idx] + inv * out_rgb[idx];
     out_rgb[stride_plane + idx] = alpha * drop_rgb[stride_plane + idx] + inv * out_rgb[stride_plane + idx];
     out_rgb[2 * stride_plane + idx] = alpha * drop_rgb[2 * stride_plane + idx] + inv * out_rgb[2 * stride_plane + idx];
+}
+
+// =========================================================================
+// Split Dynamic FP16 RIFE Kernels (4.17_lite / 4.22_lite / 4.26_heavy)
+// Supports arbitrary c_enc (4/16), c_feat (0/8), continuous scale (0, 1],
+// and optional per-pixel DRBA t_map (zero overhead when t_map == nullptr).
+// =========================================================================
+
+struct _RifeBilinTap {
+    int o00, o10, o01, o11;
+    float w00, w10, w01, w11;
+};
+
+__device__ __forceinline__ _RifeBilinTap _rife_make_tap(int H, int W, float px, float py) {
+    px = fminf(fmaxf(px, 0.0f), (float)(W - 1));
+    py = fminf(fmaxf(py, 0.0f), (float)(H - 1));
+    const int x0 = (int)floorf(px);
+    const int y0 = (int)floorf(py);
+    const int x1 = min(x0 + 1, W - 1);
+    const int y1 = min(y0 + 1, H - 1);
+    const float wx = px - (float)x0;
+    const float wy = py - (float)y0;
+    _RifeBilinTap t;
+    t.o00 = y0 * W + x0;
+    t.o10 = y0 * W + x1;
+    t.o01 = y1 * W + x0;
+    t.o11 = y1 * W + x1;
+    t.w00 = (1.0f - wy) * (1.0f - wx);
+    t.w10 = (1.0f - wy) * wx;
+    t.w01 = wy * (1.0f - wx);
+    t.w11 = wy * wx;
+    return t;
+}
+
+__device__ __forceinline__ float _rife_fetch_f16(const uint16_t* __restrict__ plane, const _RifeBilinTap& t) {
+    return t.w00 * f16_to_f32_ptx(plane[t.o00])
+         + t.w10 * f16_to_f32_ptx(plane[t.o10])
+         + t.w01 * f16_to_f32_ptx(plane[t.o01])
+         + t.w11 * f16_to_f32_ptx(plane[t.o11]);
+}
+
+__device__ __forceinline__ float _rife_fetch_f32(const float* __restrict__ plane, const _RifeBilinTap& t) {
+    return t.w00 * plane[t.o00]
+         + t.w10 * plane[t.o10]
+         + t.w01 * plane[t.o01]
+         + t.w11 * plane[t.o11];
+}
+
+// 1) Cast (and optionally bilinearly resize) planar FP32 RGB [3, H_in, W_in] -> FP16 RGB [3, H_out, W_out]
+extern "C" __global__ void rgb_f32_resize_f16(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int H_in, int W_in,
+    int H_out, int W_out)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W_out || y >= H_out || H_in <= 0 || W_in <= 0) return;
+
+    const size_t HW_in = (size_t)H_in * W_in;
+    const size_t HW_out = (size_t)H_out * W_out;
+    const size_t idx = (size_t)y * W_out + x;
+
+    if (H_in == H_out && W_in == W_out) {
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            dst[(size_t)c * HW_out + idx] = f32_to_f16_ptx(src[(size_t)c * HW_in + idx]);
+        }
+        return;
+    }
+
+    const float sx = ((float)x + 0.5f) * ((float)W_in / (float)W_out) - 0.5f;
+    const float sy = ((float)y + 0.5f) * ((float)H_in / (float)H_out) - 0.5f;
+    const _RifeBilinTap tap = _rife_make_tap(H_in, W_in, sx, sy);
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        dst[(size_t)c * HW_out + idx] = f32_to_f16_ptx(_rife_fetch_f32(src + (size_t)c * HW_in, tap));
+    }
+}
+
+// 2) Fused downsample + pack [img0(3), img1(3), f0(c_enc), f1(c_enc), t(1)] FP16 for block0
+extern "C" __global__ void rife_pack_b0_f16(
+    const uint16_t* __restrict__ img0,
+    const uint16_t* __restrict__ img1,
+    const uint16_t* __restrict__ f0,
+    const uint16_t* __restrict__ f1,
+    const float* __restrict__ t_map,   // nullable: [H_t, W_t] FP32 DRBA per-pixel timestep
+    uint16_t* __restrict__ out_buf,    // [6 + 2*c_enc + 1, Ho, Wo]
+    int H, int W, int Ho, int Wo,
+    int Ht_map, int Wt_map,
+    int c_enc,
+    float t_val)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= Wo || y >= Ho) return;
+
+    const float sx = ((float)x + 0.5f) * ((float)W / (float)Wo) - 0.5f;
+    const float sy = ((float)y + 0.5f) * ((float)H / (float)Ho) - 0.5f;
+    const _RifeBilinTap tap = _rife_make_tap(H, W, sx, sy);
+    const size_t HW = (size_t)H * W;
+    const size_t HWo = (size_t)Ho * Wo;
+    const size_t idx = (size_t)y * Wo + x;
+
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        out_buf[(size_t)c * HWo + idx]       = f32_to_f16_ptx(_rife_fetch_f16(img0 + (size_t)c * HW, tap));
+        out_buf[(size_t)(3 + c) * HWo + idx] = f32_to_f16_ptx(_rife_fetch_f16(img1 + (size_t)c * HW, tap));
+    }
+    for (int c = 0; c < c_enc; ++c) {
+        out_buf[(size_t)(6 + c) * HWo + idx]         = f32_to_f16_ptx(_rife_fetch_f16(f0 + (size_t)c * HW, tap));
+        out_buf[(size_t)(6 + c_enc + c) * HWo + idx] = f32_to_f16_ptx(_rife_fetch_f16(f1 + (size_t)c * HW, tap));
+    }
+    float tv = t_val;
+    if (t_map != nullptr && Ht_map > 0 && Wt_map > 0) {
+        const float tx = ((float)x + 0.5f) * ((float)Wt_map / (float)Wo) - 0.5f;
+        const float ty = ((float)y + 0.5f) * ((float)Ht_map / (float)Ho) - 0.5f;
+        tv = _rife_fetch_f32(t_map, _rife_make_tap(Ht_map, Wt_map, tx, ty));
+    }
+    out_buf[(size_t)(6 + 2 * c_enc) * HWo + idx] = f32_to_f16_ptx(tv);
+}
+
+// 3) Fused upsample(flow_prev + df*df_scale) + pixel-space FP16 warp of (img0,f0)/(img1,f1)
+//    + pack [img0_w(3), img1_w(3), f0_w(c_enc), f1_w(c_enc), t(1), mask(1), feat(c_feat), flow_scaled(4)]
+extern "C" __global__ void rife_warp_pack_f16(
+    const uint16_t* __restrict__ img0,      // [3, H, W]
+    const uint16_t* __restrict__ img1,      // [3, H, W]
+    const uint16_t* __restrict__ f0,        // [c_enc, H, W]
+    const uint16_t* __restrict__ f1,        // [c_enc, H, W]
+    const uint16_t* __restrict__ flow_prev, // [4, Hb, Wb] or nullptr for block0->block1
+    const uint16_t* __restrict__ b_out,     // [5 + c_feat, Hb, Wb] (df[4], mask[1], feat[c_feat])
+    const float* __restrict__ t_map,        // nullable: [Ht_map, Wt_map] FP32 DRBA timestep
+    uint16_t* __restrict__ out_buf,         // [12 + 2*c_enc + c_feat, Ht, Wt]
+    uint16_t* __restrict__ flow_out,        // [4, Ht, Wt] or nullptr
+    int H, int W, int Hb, int Wb, int Ht, int Wt,
+    int Ht_map, int Wt_map,
+    int c_enc, int c_feat,
+    float df_scale, float flow_in_scale, float t_val)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= Wt || y >= Ht) return;
+
+    const size_t HW = (size_t)H * W;
+    const size_t HWb = (size_t)Hb * Wb;
+    const size_t HWt = (size_t)Ht * Wt;
+    const size_t idx = (size_t)y * Wt + x;
+
+    const float bx = ((float)x + 0.5f) * ((float)Wb / (float)Wt) - 0.5f;
+    const float by = ((float)y + 0.5f) * ((float)Hb / (float)Ht) - 0.5f;
+    const _RifeBilinTap btap = _rife_make_tap(Hb, Wb, bx, by);
+
+    float fl[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float v = _rife_fetch_f16(b_out + (size_t)c * HWb, btap) * df_scale;
+        if (flow_prev != nullptr) {
+            v += _rife_fetch_f16(flow_prev + (size_t)c * HWb, btap);
+        }
+        fl[c] = v;
+        if (flow_out != nullptr) {
+            flow_out[(size_t)c * HWt + idx] = f32_to_f16_ptx(v);
+        }
+    }
+
+    const float fx = (Wt == W) ? (float)x : (((float)x + 0.5f) * ((float)W / (float)Wt) - 0.5f);
+    const float fy = (Ht == H) ? (float)y : (((float)y + 0.5f) * ((float)H / (float)Ht) - 0.5f);
+    const _RifeBilinTap tap0 = _rife_make_tap(H, W, fx + fl[0], fy + fl[1]);
+    const _RifeBilinTap tap1 = _rife_make_tap(H, W, fx + fl[2], fy + fl[3]);
+
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        out_buf[(size_t)c * HWt + idx]       = f32_to_f16_ptx(_rife_fetch_f16(img0 + (size_t)c * HW, tap0));
+        out_buf[(size_t)(3 + c) * HWt + idx] = f32_to_f16_ptx(_rife_fetch_f16(img1 + (size_t)c * HW, tap1));
+    }
+    for (int c = 0; c < c_enc; ++c) {
+        out_buf[(size_t)(6 + c) * HWt + idx]         = f32_to_f16_ptx(_rife_fetch_f16(f0 + (size_t)c * HW, tap0));
+        out_buf[(size_t)(6 + c_enc + c) * HWt + idx] = f32_to_f16_ptx(_rife_fetch_f16(f1 + (size_t)c * HW, tap1));
+    }
+
+    const int ch_t = 6 + 2 * c_enc;
+    float tv = t_val;
+    if (t_map != nullptr && Ht_map > 0 && Wt_map > 0) {
+        if (Ht == Ht_map && Wt == Wt_map) {
+            tv = t_map[idx];
+        } else {
+            const float tx = ((float)x + 0.5f) * ((float)Wt_map / (float)Wt) - 0.5f;
+            const float ty = ((float)y + 0.5f) * ((float)Ht_map / (float)Ht) - 0.5f;
+            tv = _rife_fetch_f32(t_map, _rife_make_tap(Ht_map, Wt_map, tx, ty));
+        }
+    }
+    out_buf[(size_t)ch_t * HWt + idx] = f32_to_f16_ptx(tv);
+
+    const int ch_mf = ch_t + 1;
+    const int n_mf = 1 + c_feat;
+    for (int c = 0; c < n_mf; ++c) {
+        out_buf[(size_t)(ch_mf + c) * HWt + idx] = f32_to_f16_ptx(_rife_fetch_f16(b_out + (size_t)(4 + c) * HWb, btap));
+    }
+
+    const int ch_fl = ch_mf + n_mf;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        out_buf[(size_t)(ch_fl + c) * HWt + idx] = f32_to_f16_ptx(fl[c] * flow_in_scale);
+    }
+}
+
+// 4) Fused final warp + sigmoid mask blend -> FP32 RGB [3, H, W]
+//    Independent (flow_mul_x, flow_mul_y) = (W/Wf, H/Hf) ensures zero drift at any continuous scale!
+extern "C" __global__ void rife_final_warp_blend_f16(
+    const uint16_t* __restrict__ img0,      // [3, H, W]
+    const uint16_t* __restrict__ img1,      // [3, H, W]
+    const uint16_t* __restrict__ flow_prev, // [4, Hf, Wf]
+    const uint16_t* __restrict__ b_last_out,// [5, Hf, Wf] (df[4], mask[1])
+    float* __restrict__ out_rgb,            // [3, H, W] FP32
+    int H, int W, int Hf, int Wf,
+    float flow_mul_x, float flow_mul_y)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+
+    const size_t HW = (size_t)H * W;
+    const size_t HWf = (size_t)Hf * Wf;
+    const size_t idx = (size_t)y * W + x;
+
+    float f0x, f0y, f1x, f1y, logit;
+    if (Hf == H && Wf == W) {
+        f0x = (f16_to_f32_ptx(flow_prev[0 * HW + idx]) + f16_to_f32_ptx(b_last_out[0 * HW + idx])) * flow_mul_x;
+        f0y = (f16_to_f32_ptx(flow_prev[1 * HW + idx]) + f16_to_f32_ptx(b_last_out[1 * HW + idx])) * flow_mul_y;
+        f1x = (f16_to_f32_ptx(flow_prev[2 * HW + idx]) + f16_to_f32_ptx(b_last_out[2 * HW + idx])) * flow_mul_x;
+        f1y = (f16_to_f32_ptx(flow_prev[3 * HW + idx]) + f16_to_f32_ptx(b_last_out[3 * HW + idx])) * flow_mul_y;
+        logit = f16_to_f32_ptx(b_last_out[4 * HW + idx]);
+    } else {
+        const float sx = ((float)x + 0.5f) * ((float)Wf / (float)W) - 0.5f;
+        const float sy = ((float)y + 0.5f) * ((float)Hf / (float)H) - 0.5f;
+        const _RifeBilinTap ftap = _rife_make_tap(Hf, Wf, sx, sy);
+        f0x = (_rife_fetch_f16(flow_prev + 0 * HWf, ftap) + _rife_fetch_f16(b_last_out + 0 * HWf, ftap)) * flow_mul_x;
+        f0y = (_rife_fetch_f16(flow_prev + 1 * HWf, ftap) + _rife_fetch_f16(b_last_out + 1 * HWf, ftap)) * flow_mul_y;
+        f1x = (_rife_fetch_f16(flow_prev + 2 * HWf, ftap) + _rife_fetch_f16(b_last_out + 2 * HWf, ftap)) * flow_mul_x;
+        f1y = (_rife_fetch_f16(flow_prev + 3 * HWf, ftap) + _rife_fetch_f16(b_last_out + 3 * HWf, ftap)) * flow_mul_y;
+        logit = _rife_fetch_f16(b_last_out + 4 * HWf, ftap);
+    }
+
+    const float m = 1.0f / (1.0f + expf(-logit));
+    const float inv_m = 1.0f - m;
+    const _RifeBilinTap tap0 = _rife_make_tap(H, W, (float)x + f0x, (float)y + f0y);
+    const _RifeBilinTap tap1 = _rife_make_tap(H, W, (float)x + f1x, (float)y + f1y);
+
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float v0 = _rife_fetch_f16(img0 + (size_t)c * HW, tap0);
+        const float v1 = _rife_fetch_f16(img1 + (size_t)c * HW, tap1);
+        out_rgb[(size_t)c * HW + idx] = m * v0 + inv_m * v1;
+    }
 }

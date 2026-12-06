@@ -53,7 +53,7 @@ class SanitizeTest(unittest.TestCase):
     def test_unknown_mode_falls_back(self) -> None:
         self.assertEqual(config.sanitize({'mode': 'weird'})['mode'], 'classic')
         self.assertEqual(config.sanitize({'engine_mode': 'fast'})['engine_mode'],
-                         'static')
+                         'dynamic')
 
     def test_private_keys_are_not_persisted(self) -> None:
         clean = config.sanitize({'_proc': object(), 'cq': 30})

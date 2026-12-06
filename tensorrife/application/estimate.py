@@ -40,6 +40,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..adapters import rife as rife_adapter
+
 __all__ = ['COSTS', 'DRBA_COST', 'STARTUP_SECONDS', 'estimate_seconds', 'explain']
 
 # 参考分辨率：1080p 与 1440p 各一组实测值
@@ -57,20 +59,19 @@ class FrameCost:
     interp_1440: float
 
 
-# 只保留当前 GUI 里可选的纯 RIFE 三档（Pareto 前沿上的三个）
+# 全动态拆分 FP16 RIFE 实测单价（RTX 5070 Ti Laptop，scale=1.0 下 1080p / 1440p 每插值帧 ms）
 COSTS: dict[str, FrameCost] = {
-    '4.17_lite': FrameCost(10.97, 17.34),
-    '4.22_lite': FrameCost(13.00, 20.73),
-    '4.26_heavy': FrameCost(18.94, 31.07),
+    '4.17_lite': FrameCost(6.79, 12.20),
+    '4.22_lite': FrameCost(7.07, 13.01),
+    '4.26_heavy': FrameCost(11.80, 19.74),
 }
 
-# GIMM-VFI-R-P 模块化纯 TRT FP16 单价：fixed_ms（锚定 Head+Core）+ per_mpx（动态 Combine + 色彩/编码）
-# 标定源：RTX 5070 Ti 4K (8.294 Mpx) Fast=69.2ms (33.8+35.4), Quality=179.4ms (140.7+38.7)
+# GIMM-VFI-R-P 全动态 O(N) 纯 TRT FP16 单价：fixed_ms（Head+Core）+ per_mpx（融合 Warp+SlimComb + 色彩/编码）
+# 标定源：RTX 5070 Ti 4K (8.294 Mpx) Fast=51.1ms 推理 / ~61ms 端到端, Quality=167.1ms 推理 / ~177ms 端到端
 GIMM_COSTS: dict[str, tuple[float, float]] = {
-    'fast': (33.8, 4.27),
-    'quality': (140.7, 4.67),
+    'fast': (31.5, 3.55),
+    'quality': (146.5, 3.65),
 }
-DEFAULT_HYBRID_GIMM_RATIO = 0.20       # 无分析路由数据时按 20% 高危帧兜底估算
 
 DRBA_COST = FrameCost(3.56, 4.92)      # 每张插值帧的光流引擎开销
 ORIGINAL_COST = FrameCost(2.83, 7.00)  # 原帧：只解码+编码，与模型无关
@@ -91,7 +92,7 @@ def _scale(cost: FrameCost, width: int, height: int) -> float:
 
 def _gimm_unit_ms(profile: str, width: int, height: int) -> float:
     prof = 'quality' if profile == 'quality' else 'fast'
-    if prof == 'quality' and (width < 960 or height < 544):
+    if prof == 'quality' and width > 0 and height > 0 and (width * height) < (960 * 540):
         prof = 'fast'
     fixed_ms, per_mpx = GIMM_COSTS[prof]
     return fixed_ms + per_mpx * _mpx(width, height)
@@ -101,45 +102,67 @@ def _cost_for(model: str) -> FrameCost:
     return COSTS.get(model, COSTS[DEFAULT_MODEL])
 
 
-def _interp_unit_ms(model: str, width: int, height: int, *,
-                    drba: bool = False,
-                    hybrid_rife: str = DEFAULT_MODEL,
-                    hybrid_gimm: str = 'fast',
-                    gimm_ratio: float | None = None) -> tuple[float, float]:
-    """返回 (每张插值帧综合耗时 ms, 其中 DRBA 增量 ms)。"""
-    drba_ms = _scale(DRBA_COST, width, height) if drba else 0.0
+def _single_model_ms(model: str, width: int, height: int, *,
+                     drba: bool = False,
+                     rife_scale: str | float = 'auto') -> tuple[float, float]:
+    """返回单个模型的 (每张插值帧耗时 ms, 其中 DRBA 增量 ms)。"""
     if model in ('gimm_fast', 'gimm_quality'):
         prof = 'quality' if model == 'gimm_quality' else 'fast'
         return _gimm_unit_ms(prof, width, height), 0.0
-    if model == 'hybrid':
-        rife_ms = _scale(_cost_for(hybrid_rife), width, height)
-        gimm_ms = _gimm_unit_ms(hybrid_gimm, width, height)
-        ratio = (DEFAULT_HYBRID_GIMM_RATIO if gimm_ratio is None
-                 else min(1.0, max(0.0, float(gimm_ratio))))
-        # DRBA 仅作用在 RIFE 帧上
-        eff_drba = drba_ms * (1.0 - ratio)
-        return (1.0 - ratio) * rife_ms + ratio * gimm_ms + eff_drba, eff_drba
-    return _scale(_cost_for(model), width, height) + drba_ms, drba_ms
+    base_ms = _scale(_cost_for(model), width, height)
+    if width > 0 and height > 0:
+        eff_model = model if model in COSTS else DEFAULT_MODEL
+        spec = rife_adapter.spec_for(eff_model)
+        w_pad = ((int(width) + spec.modulo - 1) // spec.modulo) * spec.modulo
+        h_pad = ((int(height) + spec.modulo - 1) // spec.modulo) * spec.modulo
+        w_f, h_f = rife_adapter.compute_rife_work_dims(width, height, rife_scale, eff_model)
+        ratio = min(1.0, float(w_f * h_f) / max(1.0, float(w_pad * h_pad)))
+        if ratio < 0.999:
+            # 神经网络前向按工作像素等比下降，末级全分辨率 Warp + YUV/NVENC 保留约 20% 固定下界
+            base_ms = base_ms * (0.20 + 0.80 * ratio)
+    drba_ms = _scale(DRBA_COST, width, height) if drba else 0.0
+    return base_ms + drba_ms, drba_ms
+
+
+def _interp_unit_ms(model: str, width: int, height: int, *,
+                    drba: bool = False,
+                    model_counts: dict[str, int] | None = None,
+                    rife_scale: str | float = 'auto') -> tuple[float, float]:
+    """返回 (每张插值帧综合耗时 ms, 其中 DRBA 增量 ms)。"""
+    if model_counts:
+        total = sum(max(0, int(c)) for c in model_counts.values())
+        if total > 0:
+            weighted_ms = 0.0
+            weighted_drba = 0.0
+            for m, cnt in model_counts.items():
+                n = max(0, int(cnt))
+                if n <= 0:
+                    continue
+                u, d = _single_model_ms(
+                    m or model, width, height, drba=drba, rife_scale=rife_scale)
+                weighted_ms += u * n
+                weighted_drba += d * n
+            return weighted_ms / total, weighted_drba / total
+    return _single_model_ms(model, width, height, drba=drba, rife_scale=rife_scale)
 
 
 def estimate_seconds(stats: dict, width: int, height: int,
                      model: str = DEFAULT_MODEL, *,
                      drba: bool = False,
                      startup: float | None = None,
-                     hybrid_rife: str = DEFAULT_MODEL,
-                     hybrid_gimm: str = 'fast',
-                     gimm_ratio: float | None = None) -> float:
+                     model_counts: dict[str, int] | None = None,
+                     rife_scale: str | float = 'auto') -> float:
     """按实测单价估算一次补帧要多久（秒）。
 
     ``stats`` 需要 ``keep``（原帧数）与 ``insert``（插值帧数），
-    两者都来自调度表，所以**阈值一改，预估就会跟着改**。
+    可选 ``model_counts`` 按各模型插值帧数加权计算多模型区间混用耗时，
+    可选 ``rife_scale`` 按光流工作像素比例折算 RIFE 推理耗时。
     """
     keep = max(0, int(stats.get('keep', 0)))
     insert = max(0, int(stats.get('insert', 0)))
     unit_interp, _ = _interp_unit_ms(
-        model, width, height, drba=drba,
-        hybrid_rife=hybrid_rife, hybrid_gimm=hybrid_gimm,
-        gimm_ratio=gimm_ratio)
+        model, width, height, drba=drba, model_counts=model_counts,
+        rife_scale=rife_scale)
     unit_original = _scale(ORIGINAL_COST, width, height)
     lead = STARTUP_SECONDS if startup is None else float(startup)
     return lead + (keep * unit_original + insert * unit_interp) / 1000.0
@@ -148,25 +171,21 @@ def estimate_seconds(stats: dict, width: int, height: int,
 def explain(stats: dict, width: int, height: int,
             model: str = DEFAULT_MODEL, *, drba: bool = False,
             startup: float | None = None, note: str = '',
-            hybrid_rife: str = DEFAULT_MODEL,
-            hybrid_gimm: str = 'fast',
-            gimm_ratio: float | None = None) -> str:
+            model_counts: dict[str, int] | None = None,
+            rife_scale: str | float = 'auto') -> str:
     """把预估拆开写成人话，给界面的 tooltip / 日志用。"""
     keep = max(0, int(stats.get('keep', 0)))
     insert = max(0, int(stats.get('insert', 0)))
     unit_interp, drba_unit = _interp_unit_ms(
-        model, width, height, drba=drba,
-        hybrid_rife=hybrid_rife, hybrid_gimm=hybrid_gimm,
-        gimm_ratio=gimm_ratio)
+        model, width, height, drba=drba, model_counts=model_counts,
+        rife_scale=rife_scale)
     unit_original = _scale(ORIGINAL_COST, width, height)
     lead = STARTUP_SECONDS if startup is None else float(startup)
     total = estimate_seconds(
         stats, width, height, model, drba=drba, startup=lead,
-        hybrid_rife=hybrid_rife, hybrid_gimm=hybrid_gimm,
-        gimm_ratio=gimm_ratio)
-    if model == 'hybrid':
-        pct = int(round((DEFAULT_HYBRID_GIMM_RATIO if gimm_ratio is None else gimm_ratio) * 100))
-        tag = f'hybrid({hybrid_rife}+GIMM-{hybrid_gimm}, GIMM约{pct}%)'
+        model_counts=model_counts, rife_scale=rife_scale)
+    if model_counts and len([k for k, v in model_counts.items() if v > 0]) > 1:
+        tag = '+'.join(f'{m}({c})' for m, c in model_counts.items() if c > 0)
     else:
         tag = model
     parts = [

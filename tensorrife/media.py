@@ -14,7 +14,6 @@ from pathlib import Path
 from . import config
 from .adapters import ffprobe as _ffprobe
 from .domain import timeline
-from .domain.forensics import ForensicsData
 from .domain.media_types import MediaInfo  # noqa: F401  （对外仍可 media.MediaInfo）
 
 # 兼容旧调用点：main_window 里用的 media.probe / media.probe_command / media.parse_probe_json
@@ -45,8 +44,6 @@ class Analysis:
     cam_jerk: list[float] = field(default_factory=list)
     flow_valid: list[int] = field(default_factory=list)
     flow_p98: list[float] = field(default_factory=list)
-    # Benchmark 2 伪 60fps 鉴伪四通道逐帧信号（可选，未跑鉴伪或旧缓存时为 None）
-    forensics: ForensicsData | None = None
 
     def stats(self, dup: float, scene: float, target_fps: float | None = None,
               dedupe: bool = True) -> dict:
