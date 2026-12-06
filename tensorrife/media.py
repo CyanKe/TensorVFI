@@ -2,15 +2,12 @@
 
 探测与分析的**实现**都在 `adapters/`：
 * `adapters/ffprobe.py`        —— 元数据
-* `adapters/analyze_ffmpeg.py` —— 480p 差分（兜底）
-* `adapters/analyze_engine.py` —— 全分辨率差分（默认）
+* `adapters/analyze_engine.py` —— NVDEC + CUDA 全分辨率双通道分析
 
-本模块只保留：`Analysis`（差分序列的统计）、`analysis_command` 的转接、
-以及给界面用的耗时预估。这样 `app/media.py` 里不再出现 subprocess。
+本模块只保留 `Analysis`（差分序列的统计）与给界面用的耗时预估，不出现 subprocess。
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,39 +21,6 @@ from .domain.media_types import MediaInfo  # noqa: F401  （对外仍可 media.M
 probe = _ffprobe.probe
 probe_command = _ffprobe.command
 parse_probe_json = _ffprobe.parse
-
-
-# ---------------------------------------------------------------- 分析
-
-
-def analysis_command(path: str | Path) -> list[str]:
-    """ffmpeg 分析命令。实现在 adapters/analyze_ffmpeg.py，这里只是转接。"""
-    from .adapters import analyze_ffmpeg
-    return analyze_ffmpeg.command(path)
-
-
-def parse_signal_line(line: str) -> tuple[str, float] | None:
-    """解析一行 lavfi.signalstats 元数据：返回 (键名, 数值)。"""
-    key = 'lavfi.signalstats.'
-    pos = line.find(key)
-    if pos < 0:
-        return None
-    name, sep, value = line[pos + len(key):].partition('=')
-    if not sep:
-        return None
-    try:
-        return name.strip(), float(value)
-    except ValueError:
-        return None
-
-
-def parse_progress_line(line: str) -> int | None:
-    if not line.startswith('frame='):
-        return None
-    try:
-        return int(line.split('=', 1)[1].strip())
-    except ValueError:
-        return None
 
 
 # ---------------------------------------------------------------- 统计

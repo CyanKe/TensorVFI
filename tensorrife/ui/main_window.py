@@ -58,6 +58,123 @@ class LineBuffer:
         return [rest] if rest else []
 
 
+# ---- 声明式控件构建辅助（消除重复的布局/属性样板）----
+
+def _spin(lo: int, hi: int, val: int, slot, *, step: int = 1, suffix: str = '',
+          tip: str = '', enabled: bool = True, max_w: int = 0) -> QSpinBox:
+    w = QSpinBox()
+    w.setRange(lo, hi)
+    w.setSingleStep(step)
+    w.setValue(val)
+    if suffix:
+        w.setSuffix(suffix)
+    if tip:
+        w.setToolTip(tip)
+    if max_w:
+        w.setMaximumWidth(max_w)
+    w.setEnabled(enabled)
+    w.valueChanged.connect(slot)
+    return w
+
+
+def _dspin(lo: float, hi: float, step: float, dec: int, val: float, slot, *,
+           suffix: str = '', tip: str = '', enabled: bool = True) -> QDoubleSpinBox:
+    w = QDoubleSpinBox()
+    w.setRange(lo, hi)
+    w.setSingleStep(step)
+    w.setDecimals(dec)
+    w.setValue(val)
+    if suffix:
+        w.setSuffix(suffix)
+    if tip:
+        w.setToolTip(tip)
+    w.setEnabled(enabled)
+    w.valueChanged.connect(slot)
+    return w
+
+
+def _combo(items, selected: str, slot, *, min_chars: int = 0, tip: str = '',
+           fallback: str | None = None, ignored_h: bool = False) -> QComboBox:
+    w = QComboBox()
+    if min_chars:
+        w.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        w.setMinimumContentsLength(min_chars)
+    if ignored_h:
+        w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+    for key, label in items:
+        w.addItem(label, key)
+    idx = w.findData(selected)
+    if idx < 0 and fallback is not None:
+        idx = w.findData(fallback)
+    if idx >= 0:
+        w.setCurrentIndex(idx)
+    if tip:
+        w.setToolTip(tip)
+    w.currentIndexChanged.connect(slot)
+    return w
+
+
+def _check(text: str, checked: bool, slot, *, tip: str = '') -> QCheckBox:
+    w = QCheckBox(text)
+    w.setChecked(checked)
+    if tip:
+        w.setToolTip(tip)
+    w.toggled.connect(slot)
+    return w
+
+
+def _hint(text: str = '', *, wrap: bool = False, tip: str = '') -> QLabel:
+    w = QLabel(text)
+    w.setObjectName('CardHint')
+    if wrap:
+        w.setWordWrap(True)
+    if tip:
+        w.setToolTip(tip)
+    return w
+
+
+def _btn(text: str, slot, *, name: str = '', tip: str = '',
+         checkable: bool = False, enabled: bool = True,
+         min_w: int = 0, fixed_w: int = 0) -> QPushButton:
+    w = QPushButton(text)
+    if name:
+        w.setObjectName(name)
+    if tip:
+        w.setToolTip(tip)
+    if checkable:
+        w.setCheckable(True)
+        w.toggled.connect(slot)
+    else:
+        w.clicked.connect(slot)
+    w.setEnabled(enabled)
+    if min_w:
+        w.setMinimumWidth(min_w)
+    if fixed_w:
+        w.setFixedWidth(fixed_w)
+    return w
+
+
+def _row_box(*widgets, spacing: int = 8, margins: tuple[int, int, int, int] = (0, 0, 0, 0)) -> QWidget:
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    for item in widgets:
+        if isinstance(item, tuple):
+            lay.addWidget(item[0], item[1])
+        else:
+            lay.addWidget(item)
+    return box
+
+
+def _vbox(spacing: int = 6) -> tuple[QWidget, QVBoxLayout]:
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    return box, lay
+
+
 class MainWindow(QMainWindow):
     analysis_ready = Signal(object)
 
@@ -93,10 +210,8 @@ class MainWindow(QMainWindow):
 
         self._run_proc: QProcess | None = None
         self._probe_proc: QProcess | None = None
-        self._analysis_backend = 'ffmpeg'
         self._analysis_csv = None
         self._analysis_forensics_csv = None
-        self._force_ffmpeg_analysis = False
         self._fetcher: FrameFetcher | None = None
         self._gpu_proc: QProcess | None = None
         self._busy_timer = QTimer(self)
@@ -290,321 +405,141 @@ class MainWindow(QMainWindow):
         self.mode.changed.connect(self._mode_changed)
         card.add(self.mode)
 
-        mult_box = QWidget()
-        mult_row = QHBoxLayout(mult_box)
-        mult_row.setContentsMargins(0, 0, 0, 0)
-        mult_row.setSpacing(10)
-        self.mult_spin = QSpinBox()
-        self.mult_spin.setRange(2, 8)
-        self.mult_spin.setSingleStep(1)
-        self.mult_spin.setValue(int(self.cfg.get('mult') or 2))
-        self.mult_spin.setSuffix(' 倍')
-        self.mult_spin.valueChanged.connect(self._thresholds_changed)
-        mult_row.addWidget(self.mult_spin, 1)
-        self.mult_hint = QLabel('')
-        self.mult_hint.setObjectName('CardHint')
-        mult_row.addWidget(self.mult_hint)
-        self.mult_row = FieldRow('倍率', mult_box)
+        self.mult_spin = _spin(2, 8, int(self.cfg.get('mult') or 2), self._thresholds_changed, suffix=' 倍')
+        self.mult_hint = _hint()
+        self.mult_row = FieldRow('倍率', _row_box((self.mult_spin, 1), self.mult_hint, spacing=10))
         card.add(self.mult_row)
 
-        target_box = QWidget()
-        target_row = QHBoxLayout(target_box)
-        target_row.setContentsMargins(0, 0, 0, 0)
-        target_row.setSpacing(10)
-        self.target_spin = QDoubleSpinBox()
-        self.target_spin.setRange(1.0, 480.0)
-        self.target_spin.setDecimals(3)
-        self.target_spin.setSingleStep(1.0)
-        self.target_spin.setValue(float(self.cfg.get('target_fps') or 60.0))
-        self.target_spin.valueChanged.connect(self._thresholds_changed)
-        target_row.addWidget(self.target_spin, 1)
-        self.target_hint = QLabel('')
-        self.target_hint.setObjectName('CardHint')
-        self.target_hint.setToolTip('相对源帧率的倍数；非整数倍率会产生 3:2 抖动')
-        target_row.addWidget(self.target_hint)
-        self.target_row = FieldRow('目标帧率', target_box)
+        self.target_spin = _dspin(1.0, 480.0, 1.0, 3, float(self.cfg.get('target_fps') or 60.0), self._thresholds_changed)
+        self.target_hint = _hint(tip='相对源帧率的倍数；非整数倍率会产生 3:2 抖动')
+        self.target_row = FieldRow('目标帧率', _row_box((self.target_spin, 1), self.target_hint, spacing=10))
         card.add(self.target_row)
 
-        self.model = QComboBox()
-        self.model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.model.setMinimumContentsLength(14)
-        for key, label in config.MODEL_LABELS.items():
-            self.model.addItem(label, key)
-        # 旧配置里可能存着已经下架的模型（4.25 / IFRNet 等），退回推荐档
-        saved_model = str(self.cfg.get('model') or '')
-        index = self.model.findData(saved_model)
-        if index < 0:
-            index = self.model.findData('4.22_lite')
-        if index >= 0:
-            self.model.setCurrentIndex(index)
-        self.model.currentIndexChanged.connect(self._model_changed)
+        self.model = _combo(config.MODEL_LABELS.items(), str(self.cfg.get('model') or ''),
+                            self._model_changed, min_chars=14, fallback='4.22_lite')
         card.add(FieldRow('模型', self.model))
 
-        # 混合路由专属设置：配置默认主力 RIFE 模型与 GIMM-VFI 兜底档位（非混合模式自动隐藏）
-        self.hybrid_box = QWidget()
-        hybrid_lay = QVBoxLayout(self.hybrid_box)
-        hybrid_lay.setContentsMargins(0, 0, 0, 0)
-        hybrid_lay.setSpacing(6)
-
-        self.hybrid_rife_combo = QComboBox()
-        self.hybrid_rife_combo.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.hybrid_rife_combo.setMinimumContentsLength(12)
-        for key, label in config.RIFE_MODEL_LABELS.items():
-            self.hybrid_rife_combo.addItem(label, key)
-        hr_idx = self.hybrid_rife_combo.findData(
-            str(self.cfg.get('hybrid_rife_model') or '4.22_lite'))
-        if hr_idx >= 0:
-            self.hybrid_rife_combo.setCurrentIndex(hr_idx)
-        self.hybrid_rife_combo.currentIndexChanged.connect(self._model_changed)
-        hybrid_lay.addWidget(FieldRow('混合主力', self.hybrid_rife_combo))
-
-        self.hybrid_gimm_combo = QComboBox()
-        self.hybrid_gimm_combo.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.hybrid_gimm_combo.setMinimumContentsLength(12)
-        for key, label in config.GIMM_PROFILE_LABELS.items():
-            self.hybrid_gimm_combo.addItem(label, key)
-        hg_idx = self.hybrid_gimm_combo.findData(
-            str(self.cfg.get('hybrid_gimm_profile') or 'fast'))
-        if hg_idx >= 0:
-            self.hybrid_gimm_combo.setCurrentIndex(hg_idx)
-        self.hybrid_gimm_combo.currentIndexChanged.connect(self._model_changed)
-        hybrid_lay.addWidget(FieldRow('兜底档位', self.hybrid_gimm_combo))
-
-        self.hybrid_hint = QLabel('')
-        self.hybrid_hint.setObjectName('CardHint')
-        self.hybrid_hint.setWordWrap(True)
-        hybrid_lay.addWidget(self.hybrid_hint)
+        self.hybrid_box, hybrid_lay = _vbox(6)
+        self.hybrid_rife_combo = _combo(
+            config.RIFE_MODEL_LABELS.items(), str(self.cfg.get('hybrid_rife_model') or '4.22_lite'),
+            self._model_changed, min_chars=12)
+        self.hybrid_gimm_combo = _combo(
+            config.GIMM_PROFILE_LABELS.items(), str(self.cfg.get('hybrid_gimm_profile') or 'fast'),
+            self._model_changed, min_chars=12)
+        self.hybrid_hint = _hint(wrap=True)
+        for item in (FieldRow('混合主力', self.hybrid_rife_combo),
+                     FieldRow('兜底档位', self.hybrid_gimm_combo), self.hybrid_hint):
+            hybrid_lay.addWidget(item)
         card.add(self.hybrid_box)
 
-        self.dyn_check = QCheckBox('跨分辨率复用 TensorRT 引擎')
-        self.dyn_check.setChecked(self.cfg.get('engine_mode') == 'dynamic')
-        self.dyn_check.setToolTip(
-            '省构建与磁盘：不再为每个分辨率建一份引擎。'
-            '代价是偏离 opt 分辨率时慢 6~12%（1080p 无损失）。')
-        self.dyn_check.toggled.connect(self._engine_mode_changed)
+        self.dyn_check = _check(
+            '跨分辨率复用 TensorRT 引擎', self.cfg.get('engine_mode') == 'dynamic',
+            self._engine_mode_changed,
+            tip='省构建与磁盘：不再为每个分辨率建一份引擎。代价是偏离 opt 分辨率时慢 6~12%（1080p 无损失）。')
         card.add(self.dyn_check)
 
-        self.dup_spin = QDoubleSpinBox()
-        self.dup_spin.setRange(0.02, 20.0)
-        self.dup_spin.setSingleStep(0.05)
-        self.dup_spin.setDecimals(2)
-        self.dup_spin.setValue(float(self.cfg['dup_threshold']))
-        self.dup_spin.valueChanged.connect(self._thresholds_changed)
+        self.dup_spin = _dspin(0.02, 20.0, 0.05, 2, float(self.cfg['dup_threshold']), self._thresholds_changed)
         self.dup_row = FieldRow('重复阈值', self.dup_spin, '低于视为重复帧')
         card.add(self.dup_row)
 
-        self.adapt_check = QCheckBox('按镜头运动判断重复帧')
-        self.adapt_check.setChecked(bool(self.cfg.get('dup_adaptive', True)))
-        self.adapt_check.setToolTip(
-            '关掉＝单一全局阈值（有引擎分块统计时使用 8×8 去噪块差并保留防误杀保护）。\n'
-            '打开＝滑窗节拍检测（30→60 / 20→60 / 3:2）+ 局部相对判据 + 局部/渐变保护。\n'
-            '好处：压制噪声导致的重复帧能被准确识别，纯黑文字渐变与静止页小图标不再被误杀。\n'
-            '需要微调保护灵敏度或真静止策略时，可展开下方「高级判定参数」。')
-        self.adapt_check.toggled.connect(self._adapt_changed)
+        self.adapt_check = _check(
+            '按镜头运动判断重复帧', bool(self.cfg.get('dup_adaptive', True)), self._adapt_changed,
+            tip='关掉＝单一全局阈值（有引擎分块统计时使用 8×8 去噪块差并保留防误杀保护）。\n'
+                '打开＝滑窗节拍检测（30→60 / 20→60 / 3:2）+ 局部相对判据 + 局部/渐变保护。\n'
+                '需要微调保护灵敏度或真静止策略时，可展开下方「高级判定参数」。')
         self._sched_timer = QTimer(self)
         self._sched_timer.setSingleShot(True)
         self._sched_timer.setInterval(300)
         self._sched_timer.timeout.connect(self._rebuild_schedule_now)
         card.add(self.adapt_check)
 
-        self.scene_spin = QDoubleSpinBox()
-        self.scene_spin.setRange(1.0, 120.0)
-        self.scene_spin.setSingleStep(1.0)
-        self.scene_spin.setDecimals(1)
-        self.scene_spin.setValue(float(self.cfg['scene_threshold']))
-        self.scene_spin.valueChanged.connect(self._thresholds_changed)
+        self.scene_spin = _dspin(1.0, 120.0, 1.0, 1, float(self.cfg['scene_threshold']), self._thresholds_changed)
         card.add(FieldRow('转场阈值', self.scene_spin, '达到则冻结插帧'))
 
-        skip_box = QWidget()
-        skip_row = QHBoxLayout(skip_box)
-        skip_row.setContentsMargins(0, 0, 0, 0)
-        skip_row.setSpacing(8)
-        self.skip_check = QCheckBox('跳过静止与黑屏')
-        self.skip_check.setToolTip('低于帧间差阈值时，复制原帧以跳过插值。')
-        self.skip_check.setChecked(bool(self.cfg.get('skip_static_on')))
-        self.skip_check.toggled.connect(self._skip_changed)
-        skip_row.addWidget(self.skip_check, 1)
-        self.skip_spin = QDoubleSpinBox()
-        self.skip_spin.setRange(0.05, 20.0)
-        self.skip_spin.setSingleStep(0.1)
-        self.skip_spin.setDecimals(2)
-        self.skip_spin.setValue(float(self.cfg.get('skip_static') or 1.0))
-        self.skip_spin.setToolTip('帧间差低于此值就当作静止（8-bit 灰阶）')
-        self.skip_spin.valueChanged.connect(self._skip_changed)
-        skip_row.addWidget(self.skip_spin)
-        card.add(skip_box)
-        self.mode_hint = QLabel('')
-        self.mode_hint.setObjectName('CardHint')
-        self.mode_hint.setWordWrap(True)
+        self.skip_check = _check('跳过静止与黑屏', bool(self.cfg.get('skip_static_on')),
+                                 self._skip_changed, tip='低于帧间差阈值时，复制原帧以跳过插值。')
+        self.skip_spin = _dspin(0.05, 20.0, 0.1, 2, float(self.cfg.get('skip_static') or 1.0),
+                                self._skip_changed, tip='帧间差低于此值就当作静止（8-bit 灰阶）')
+        card.add(_row_box((self.skip_check, 1), self.skip_spin, spacing=8))
+        self.mode_hint = _hint(wrap=True)
         card.add(self.mode_hint)
         return card
 
     def _build_adv_detect_card(self) -> Card:
         card = Card('高级判定参数', '默认即可')
         card.body().setSpacing(8)
+        cfg = self.cfg
 
-        self.local_peak_spin = QDoubleSpinBox()
-        self.local_peak_spin.setRange(0.0, 30.0)
-        self.local_peak_spin.setSingleStep(0.5)
-        self.local_peak_spin.setDecimals(1)
-        self.local_peak_spin.setValue(float(self.cfg.get('local_peak_thr', 5.0)))
-        self.local_peak_spin.setToolTip(
-            '局部变化保护阈值（32×32 区域 4×4 去噪块超额差）。\n'
-            '静止说明页上出现小图标旋转、字幕弹出、光标闪烁时，全图均值很小但该值很大。\n'
-            '越低越敏感，设为 0 关闭此保护。')
-        self.local_peak_spin.valueChanged.connect(self._adv_detect_changed)
-        card.add(FieldRow('局部保护', self.local_peak_spin, '0=关 · 保小图标'))
+        self.local_peak_spin = _dspin(
+            0.0, 30.0, 0.5, 1, float(cfg.get('local_peak_thr', 5.0)), self._adv_detect_changed,
+            tip='局部变化保护阈值（32×32 区域 4×4 去噪块超额差），越低越敏感，设为 0 关闭。')
+        self.fade_drift_spin = _dspin(
+            0.0, 12.0, 0.5, 1, float(cfg.get('fade_drift_thr', 3.0)), self._adv_detect_changed,
+            tip='渐变与微变保护阈值（相对动态锚点累积漂移 / 单向趋势），设为 0 关闭。')
+        self.cadence_spin = _dspin(
+            1.2, 5.0, 0.1, 1, float(cfg.get('cadence_ratio', 2.0)), self._adv_detect_changed,
+            tip='局部滑窗节拍检测的峰/谷中位数比值（30→60、20→60、24→60 3:2）。')
+        for label, widget, hint in (
+            ('局部保护', self.local_peak_spin, '0=关 · 保小图标'),
+            ('渐变保护', self.fade_drift_spin, '0=关 · 保文字渐变'),
+            ('节拍倍率', self.cadence_spin, '低=更抓压制重复'),
+        ):
+            card.add(FieldRow(label, widget, hint))
 
-        self.fade_drift_spin = QDoubleSpinBox()
-        self.fade_drift_spin.setRange(0.0, 12.0)
-        self.fade_drift_spin.setSingleStep(0.5)
-        self.fade_drift_spin.setDecimals(1)
-        self.fade_drift_spin.setValue(float(self.cfg.get('fade_drift_thr', 3.0)))
-        self.fade_drift_spin.setToolTip(
-            '渐变与微变保护阈值（相对动态锚点的局部累积漂移 / 单向亮度趋势）。\n'
-            '保护纯黑背景下的文字淡入淡出与静止页微弱呼吸小图标，不误伤真静止画面。\n'
-            '越低越敏感，设为 0 关闭此保护。')
-        self.fade_drift_spin.valueChanged.connect(self._adv_detect_changed)
-        card.add(FieldRow('渐变保护', self.fade_drift_spin, '0=关 · 保文字渐变'))
-
-        self.cadence_spin = QDoubleSpinBox()
-        self.cadence_spin.setRange(1.2, 5.0)
-        self.cadence_spin.setSingleStep(0.1)
-        self.cadence_spin.setDecimals(1)
-        self.cadence_spin.setValue(float(self.cfg.get('cadence_ratio', 2.0)))
-        self.cadence_spin.setToolTip(
-            '局部滑窗节拍检测的峰/谷中位数比值（支持 30→60、20→60、24→60 3:2）。\n'
-            '压制噪声大、重复帧差值偏高时可适当调小（如 1.6）；\n'
-            '若慢摇被误判成交替节拍可调大（如 2.5）。')
-        self.cadence_spin.valueChanged.connect(self._adv_detect_changed)
-        card.add(FieldRow('节拍倍率', self.cadence_spin, '低=更抓压制重复'))
-
-        self.static_protect_check = QCheckBox('真静止段保留边界并跳过推理')
-        self.static_protect_check.setChecked(bool(self.cfg.get('static_protect', True)))
-        self.static_protect_check.setToolTip(
-            '将长静止卡片/黑屏停顿与运动重复帧分开处理：\n'
-            '保留静止段首尾边界帧，中间直接零推理复制，\n'
-            '避免画面在停顿期间被拉成缓慢形变，也避免无用推理与纹理呼吸。')
-        self.static_protect_check.toggled.connect(self._adv_detect_changed)
+        self.static_protect_check = _check(
+            '真静止段保留边界并跳过推理', bool(cfg.get('static_protect', True)), self._adv_detect_changed,
+            tip='保留静止段首尾边界帧，中间零推理复制，避免停顿期缓慢形变与纹理呼吸。')
+        self.static_run_spin = _spin(
+            2, 60, max(2, int(cfg.get('static_min_run', 8))), self._adv_detect_changed,
+            suffix=' 帧', enabled=self.static_protect_check.isChecked(),
+            tip='连续至少多少帧无运动且无局部/漂移变化才划为真静止段。')
         card.add(self.static_protect_check)
-
-        self.static_run_spin = QSpinBox()
-        self.static_run_spin.setRange(2, 60)
-        self.static_run_spin.setSingleStep(1)
-        self.static_run_spin.setSuffix(' 帧')
-        self.static_run_spin.setValue(max(2, int(self.cfg.get('static_min_run', 8))))
-        self.static_run_spin.setEnabled(self.static_protect_check.isChecked())
-        self.static_run_spin.setToolTip('连续至少多少帧无运动且无局部/漂移变化才划为真静止段。')
-        self.static_run_spin.valueChanged.connect(self._adv_detect_changed)
         card.add(FieldRow('静止帧数', self.static_run_spin, '≥此数判真静止'))
 
-        self.camera_comp_check = QCheckBox('相机运动补偿（运镜/缩放穿透）')
-        self.camera_comp_check.setChecked(bool(self.cfg.get('camera_comp', True)))
-        self.camera_comp_check.setToolTip(
-            '使用 B2_gpu 稀疏光流与 4-DOF 相似变换扣除平滑运镜/缩放，\n'
-            '识别 60fps 推拉平移下隐藏的 30/24fps 底片，同时不误冻纯静态镜头移动。\n'
-            '取消勾选可即时退回纯像素 B0 通道做对比，无需重新分析。')
-        self.camera_comp_check.toggled.connect(self._camera_comp_toggled)
-        card.add(self.camera_comp_check)
-
-        self.b2_only_check = QCheckBox('仅使用 B2 光流判定（停用 B0 像素通道）')
-        self.b2_only_check.setChecked(bool(self.cfg.get('b2_only', False)))
+        self.camera_comp_check = _check(
+            '相机运动补偿（运镜/缩放穿透）', bool(cfg.get('camera_comp', True)), self._camera_comp_toggled,
+            tip='使用 B2_gpu 稀疏光流与 4-DOF 相似变换扣除平滑运镜/缩放，识别隐藏的 30/24fps 底片。')
+        self.b2_only_check = _check(
+            '仅使用 B2 光流判定（停用 B0 像素通道）', bool(cfg.get('b2_only', False)), self._b2_only_toggled,
+            tip='全片统一由 B2_gpu 补偿残差判定重复帧，停用 B0 像素保护（保留转场与震屏保护）。')
         if self.b2_only_check.isChecked() and not self.camera_comp_check.isChecked():
             self.camera_comp_check.setChecked(True)
-        self.b2_only_check.setToolTip(
-            '全片（含静镜头）统一由 B2_gpu 稀疏光流补偿残差判定重复帧，\n'
-            '停用 B0 像素/分块判定与局部/渐变保护（仍保留转场检测与剧烈震屏保护）。\n'
-            '适合重度噪点/闪烁素材或对比纯 B2 效果；无光流数据时自动回退 B0。')
-        self.b2_only_check.toggled.connect(self._b2_only_toggled)
+        card.add(self.camera_comp_check)
         card.add(self.b2_only_check)
-
         self.local_peak_spin.setEnabled(not self.b2_only_check.isChecked())
         self.fade_drift_spin.setEnabled(not self.b2_only_check.isChecked())
 
-        self.shake_protect_spin = QDoubleSpinBox()
-        self.shake_protect_spin.setRange(0.0, 10.0)
-        self.shake_protect_spin.setSingleStep(0.2)
-        self.shake_protect_spin.setDecimals(1)
-        self.shake_protect_spin.setValue(float(self.cfg.get('shake_protect_thr', 2.0)))
-        self.shake_protect_spin.setEnabled(
-            self.camera_comp_check.isChecked() or self.b2_only_check.isChecked())
-        self.shake_protect_spin.setToolTip(
-            '剧烈震屏自动保留阈值（相机二阶急转强度，1080p 等效像素）。\n'
-            '平滑平移/缩放会放行补帧，剧烈高频手持震屏自动保留原 60fps；\n'
-            '越低越敏感，设为 0 关闭震屏保护（源帧率上限模式下服从上限）。')
-        self.shake_protect_spin.valueChanged.connect(self._adv_detect_changed)
+        self.shake_protect_spin = _dspin(
+            0.0, 10.0, 0.2, 1, float(cfg.get('shake_protect_thr', 2.0)), self._adv_detect_changed,
+            enabled=(self.camera_comp_check.isChecked() or self.b2_only_check.isChecked()),
+            tip='剧烈震屏自动保留阈值（相机二阶急转强度，1080p 等效像素），0 关闭。')
+        self.hybrid_flow_spin = _dspin(
+            0.5, 20.0, 0.2, 1, round(float(cfg.get('hybrid_flow_thr', 0.036)) * 100.0, 1),
+            self._adv_detect_changed, suffix=' %',
+            tip='混合路由触发 GIMM-VFI-R-P 兜底的局部大位移阈值（光流 p98 占短边百分比，默认 3.6%）。')
         card.add(FieldRow('震屏保护', self.shake_protect_spin, '0=关 · 保剧烈震屏'))
-
-        self.hybrid_flow_spin = QDoubleSpinBox()
-        self.hybrid_flow_spin.setRange(0.5, 20.0)
-        self.hybrid_flow_spin.setSingleStep(0.2)
-        self.hybrid_flow_spin.setDecimals(1)
-        self.hybrid_flow_spin.setSuffix(' %')
-        self.hybrid_flow_spin.setValue(
-            round(float(self.cfg.get('hybrid_flow_thr', 0.036)) * 100.0, 1))
-        self.hybrid_flow_spin.setToolTip(
-            '混合路由触发 GIMM-VFI-R-P 兜底的局部大位移阈值（光流 p98 占画面短边百分比）。\n'
-            '默认 3.6%（4K 约 78 px），并自动加 ±1 帧同镜头迟滞；调低更积极启用 GIMM。')
-        self.hybrid_flow_spin.valueChanged.connect(self._adv_detect_changed)
         card.add(FieldRow('混合阈值', self.hybrid_flow_spin, '大位移切 GIMM'))
 
-        self.forensics_check = QCheckBox('伪 60fps 鉴伪检测（GPU 单趟）')
-        self.forensics_check.setChecked(bool(self.cfg.get('forensics_on', True)))
-        self.forensics_check.setToolTip(
-            '在「分析画面」时顺带运行纯 GPU 零拷贝四通道鉴伪（S1–S4），\n'
-            '自动识别光流/劣质补帧生成的伪 60fps 视频并定位破损帧（4K 约 0.5 ms/帧）。\n'
-            '正常原生 60fps 与重复帧视频零误报，仅在下次「分析画面」时生效。')
-        self.forensics_check.toggled.connect(self._adv_detect_changed)
+        self.forensics_check = _check(
+            '伪 60fps 鉴伪检测（GPU 单趟）', bool(cfg.get('forensics_on', True)), self._adv_detect_changed,
+            tip='分析画面时同步运行纯 GPU 零拷贝四通道鉴伪（S1–S4），定位劣质补帧与破损帧。')
         card.add(self.forensics_check)
 
-        self.ui_protect_combo = QComboBox()
-        self.ui_protect_combo.addItem('关闭', 'off')
-        self.ui_protect_combo.addItem('手选框 + 自动差分', 'boxes')
-        self.ui_protect_combo.addItem('全图自动差分', 'auto')
-        ui_idx = self.ui_protect_combo.findData(
-            str(self.cfg.get('ui_protect_mode') or 'off'))
-        if ui_idx >= 0:
-            self.ui_protect_combo.setCurrentIndex(ui_idx)
-        self.ui_protect_combo.setToolTip(
-            '去重补帧时把被丢弃源帧中 60fps 跳动的 UI / 血条 / 字幕像素无损贴回合成帧：\n'
-            '· 手选框 + 自动差分：仅在预览图手选框内按重复间隙差分抠出跳动 UI（无 UI 镜头自动不触发）；\n'
-            '· 全图自动差分：无需手框，全图按重复间隙差分自动抠出 60fps 局部变化像素。')
-        self.ui_protect_combo.currentIndexChanged.connect(self._adv_detect_changed)
+        self.ui_protect_combo = _combo(
+            [('off', '关闭'), ('boxes', '手选框 + 自动差分'), ('auto', '全图自动差分')],
+            str(cfg.get('ui_protect_mode') or 'off'), self._adv_detect_changed,
+            tip='去重补帧时把被丢弃源帧中 60fps 跳动的 UI / 血条 / 字幕像素无损贴回合成帧。')
         card.add(FieldRow('UI 保留', self.ui_protect_combo))
 
-        ui_thr_box = QWidget()
-        ui_thr_row = QHBoxLayout(ui_thr_box)
-        ui_thr_row.setContentsMargins(0, 0, 0, 0)
-        ui_thr_row.setSpacing(6)
-        self.ui_diff_spin = QDoubleSpinBox()
-        self.ui_diff_spin.setRange(2.0, 40.0)
-        self.ui_diff_spin.setSingleStep(1.0)
-        self.ui_diff_spin.setDecimals(1)
-        self.ui_diff_spin.setValue(float(self.cfg.get('ui_diff_thr', 8.0)))
-        self.ui_diff_spin.setEnabled(self.ui_protect_combo.currentData() != 'off')
-        self.ui_diff_spin.setToolTip(
-            '重复间隙 |丢弃帧 - 前保留帧| 触发 UI 像素贴回的 8-bit 阈值（默认 8.0；调低更敏感，调高防噪点）。')
-        self.ui_diff_spin.valueChanged.connect(self._adv_detect_changed)
-        ui_thr_row.addWidget(self.ui_diff_spin, 1)
-        self.ui_clear_btn = QPushButton('清除框')
-        self.ui_clear_btn.setObjectName('Ghost')
-        self.ui_clear_btn.setEnabled(False)
-        self.ui_clear_btn.clicked.connect(self._clear_ui_boxes)
-        ui_thr_row.addWidget(self.ui_clear_btn)
-        card.add(FieldRow('UI 阈值', ui_thr_box))
+        self.ui_diff_spin = _dspin(
+            2.0, 40.0, 1.0, 1, float(cfg.get('ui_diff_thr', 8.0)), self._adv_detect_changed,
+            enabled=self.ui_protect_combo.currentData() != 'off',
+            tip='重复间隙 |丢弃帧 - 前保留帧| 触发 UI 像素贴回的 8-bit 阈值（默认 8.0）。')
+        self.ui_clear_btn = _btn('清除框', self._clear_ui_boxes, name='Ghost', enabled=False)
+        card.add(FieldRow('UI 阈值', _row_box((self.ui_diff_spin, 1), self.ui_clear_btn, spacing=6)))
 
-        reset_row = QHBoxLayout()
-        reset_row.setContentsMargins(0, 0, 0, 0)
-        adv_hint = QLabel('需「引擎分析」双通道生效')
-        adv_hint.setObjectName('CardHint')
-        reset_row.addWidget(adv_hint, 1)
-        self.adv_reset_btn = QPushButton('恢复默认')
-        self.adv_reset_btn.setObjectName('Ghost')
-        self.adv_reset_btn.clicked.connect(self._reset_adv_detect)
-        reset_row.addWidget(self.adv_reset_btn)
-        card.add_layout(reset_row)
+        self.adv_reset_btn = _btn('恢复默认', self._reset_adv_detect, name='Ghost')
+        card.add(_row_box((_hint('需「引擎分析」双通道生效'), 1), self.adv_reset_btn, spacing=6))
         return card
 
     def _camera_comp_toggled(self, checked: bool) -> None:
@@ -677,127 +612,64 @@ class MainWindow(QMainWindow):
         card = Card('节奏策略', '四选一互斥')
         card.body().setSpacing(8)
         self.rhythm_mode = Segmented([
-            ('standard', '标准'),
-            ('drba', 'DRBA'),
-            ('fps_cap', '源帧率上限'),
-            ('repair_fake60', '伪60修复'),
+            ('standard', '标准'), ('drba', 'DRBA'),
+            ('fps_cap', '源帧率上限'), ('repair_fake60', '伪60修复'),
         ])
         self.rhythm_mode.changed.connect(self._rhythm_mode_changed)
         card.add(self.rhythm_mode)
 
-        # ---- ① 标准模式提示 ----
-        self._rhythm_std_hint = QLabel(
-            '按补帧设置自动判定；手绘保拍选 DRBA，升帧压制选源帧率上限，烂补帧片选伪60修复。')
-        self._rhythm_std_hint.setObjectName('CardHint')
-        self._rhythm_std_hint.setWordWrap(True)
+        self._rhythm_std_hint = _hint(
+            '按补帧设置自动判定；手绘保拍选 DRBA，升帧压制选源帧率上限，烂补帧片选伪60修复。', wrap=True)
         card.add(self._rhythm_std_hint)
 
-        # ---- ② DRBA 参数区 ----
-        self._rhythm_drba_box = QWidget()
-        drba_lay = QVBoxLayout(self._rhythm_drba_box)
-        drba_lay.setContentsMargins(0, 0, 0, 0)
-        drba_lay.setSpacing(6)
-
-        slider_box = QWidget()
-        slider_row = QHBoxLayout(slider_box)
-        slider_row.setContentsMargins(0, 0, 0, 0)
-        slider_row.setSpacing(10)
+        self._rhythm_drba_box, drba_lay = _vbox(6)
         self.drba_slider = QSlider(Qt.Horizontal)
         self.drba_slider.setRange(0, 150)
         self.drba_slider.setSingleStep(5)
         self.drba_slider.setPageStep(10)
-        self.drba_slider.setValue(
-            int(round(float(self.cfg.get('drba_strength', 1.0)) * 100)))
+        self.drba_slider.setValue(int(round(float(self.cfg.get('drba_strength', 1.0)) * 100)))
         self.drba_slider.valueChanged.connect(self._drba_strength_changed)
-        slider_row.addWidget(self.drba_slider, 1)
         self.drba_value = QLabel(f'{self.drba_slider.value()}%')
         self.drba_value.setMinimumWidth(46)
-        slider_row.addWidget(self.drba_value)
-        self.drba_row = FieldRow('强度', slider_box, '0% = 关闭')
+        self.drba_row = FieldRow('强度', _row_box((self.drba_slider, 1), self.drba_value, spacing=10), '0% = 关闭')
+        self.drba_hint = _hint(wrap=True)
         drba_lay.addWidget(self.drba_row)
-
-        self.drba_hint = QLabel('')
-        self.drba_hint.setObjectName('CardHint')
-        self.drba_hint.setWordWrap(True)
         drba_lay.addWidget(self.drba_hint)
         card.add(self._rhythm_drba_box)
 
-        # ---- ③ 源帧率上限参数区 ----
-        self._rhythm_cap_box = QWidget()
-        cap_lay = QVBoxLayout(self._rhythm_cap_box)
-        cap_lay.setContentsMargins(0, 0, 0, 0)
-        cap_lay.setSpacing(6)
-
-        self.cap_preset = QComboBox()
-        for key, label in (
-            ('half', '压制帧率的一半（自动）'),
-            ('30', '30 fps'),
-            ('29.97', '29.97 fps（NTSC）'),
-            ('25', '25 fps（PAL）'),
-            ('24', '24 fps（3:2 压制）'),
-            ('23.976', '23.976 fps（NTSC 3:2）'),
-            ('20', '20 fps（一拍三）'),
-            ('15', '15 fps（一拍四）'),
-            ('custom', '自定义帧率…'),
-        ):
-            self.cap_preset.addItem(label, key)
-        self.cap_preset.currentIndexChanged.connect(self._cap_preset_changed)
-        cap_lay.addWidget(FieldRow('上限设定', self.cap_preset))
-
-        self.cap_spin = QDoubleSpinBox()
-        self.cap_spin.setRange(1.0, 240.0)
-        self.cap_spin.setDecimals(3)
-        self.cap_spin.setSingleStep(1.0)
-        self.cap_spin.setSuffix(' fps')
-        self.cap_spin.setValue(float(self.cfg.get('fps_cap', 30.0)))
-        self.cap_spin.valueChanged.connect(self._cap_spin_changed)
+        self._rhythm_cap_box, cap_lay = _vbox(6)
+        self.cap_preset = _combo([
+            ('half', '压制帧率的一半（自动）'), ('30', '30 fps'), ('29.97', '29.97 fps（NTSC）'),
+            ('25', '25 fps（PAL）'), ('24', '24 fps（3:2 压制）'), ('23.976', '23.976 fps（NTSC 3:2）'),
+            ('20', '20 fps（一拍三）'), ('15', '15 fps（一拍四）'), ('custom', '自定义帧率…'),
+        ], 'half', self._cap_preset_changed)
+        self.cap_spin = _dspin(1.0, 240.0, 1.0, 3, float(self.cfg.get('fps_cap', 30.0)),
+                               self._cap_spin_changed, suffix=' fps')
         self.cap_custom_row = FieldRow('自定义上限', self.cap_spin, '低于源帧率生效')
-        cap_lay.addWidget(self.cap_custom_row)
-
-        self.cap_hint = QLabel('')
-        self.cap_hint.setObjectName('CardHint')
-        self.cap_hint.setWordWrap(True)
-        cap_lay.addWidget(self.cap_hint)
+        self.cap_hint = _hint(wrap=True)
+        for item in (FieldRow('上限设定', self.cap_preset), self.cap_custom_row, self.cap_hint):
+            cap_lay.addWidget(item)
         card.add(self._rhythm_cap_box)
 
-        # ---- ④ 伪 60fps 修复参数区 ----
-        self._rhythm_repair_box = QWidget()
-        rep_lay = QVBoxLayout(self._rhythm_repair_box)
-        rep_lay.setContentsMargins(0, 0, 0, 0)
-        rep_lay.setSpacing(6)
-
-        self.repair_strategy_combo = QComboBox()
-        self.repair_strategy_combo.addItem('全量重补（丢假相位，破损走 GIMM）', 'drop_parity')
-        self.repair_strategy_combo.addItem('仅修破损帧（好帧保留，直走 GIMM）', 'bad_only')
-        self.repair_strategy_combo.currentIndexChanged.connect(self._repair_opts_changed)
-        rep_lay.addWidget(FieldRow('修复策略', self.repair_strategy_combo))
-
-        self.repair_parity_combo = QComboBox()
-        self.repair_parity_combo.addItem('自动逐镜头锁相（推荐）', 'auto')
-        self.repair_parity_combo.addItem('丢弃奇数帧 (1, 3, 5…)', 'odd')
-        self.repair_parity_combo.addItem('丢弃偶数帧 (0, 2, 4…)', 'even')
-        self.repair_parity_combo.currentIndexChanged.connect(self._repair_opts_changed)
-        rep_lay.addWidget(FieldRow('假帧相位', self.repair_parity_combo))
-
-        self.repair_bad_spin = QDoubleSpinBox()
-        self.repair_bad_spin.setRange(0.05, 3.0)
-        self.repair_bad_spin.setSingleStep(0.05)
-        self.repair_bad_spin.setDecimals(2)
-        self.repair_bad_spin.setValue(float(self.cfg.get('repair_bad_thr', 0.35)))
-        self.repair_bad_spin.setToolTip(
-            '假帧破损分阈值（S_fused）：\n'
-            '· 仅修破损帧：仅重补 ≥ 此值的严重破损假帧，且 100% 强制走 GIMM-VFI-R-P；\n'
-            '· 全量重补：全部假相位帧重补，且 ≥ 此值的破损帧在混合路由中强制走 GIMM。')
-        self.repair_bad_spin.valueChanged.connect(self._repair_opts_changed)
-        rep_lay.addWidget(FieldRow('破损阈值', self.repair_bad_spin, '越高越保守'))
-
-        self.repair_hint = QLabel('')
-        self.repair_hint.setObjectName('CardHint')
-        self.repair_hint.setWordWrap(True)
-        rep_lay.addWidget(self.repair_hint)
+        self._rhythm_repair_box, rep_lay = _vbox(6)
+        self.repair_strategy_combo = _combo([
+            ('drop_parity', '全量重补（丢假相位，破损走 GIMM）'),
+            ('bad_only', '仅修破损帧（好帧保留，直走 GIMM）'),
+        ], 'drop_parity', self._repair_opts_changed)
+        self.repair_parity_combo = _combo([
+            ('auto', '自动逐镜头锁相（推荐）'), ('odd', '丢弃奇数帧 (1, 3, 5…)'), ('even', '丢弃偶数帧 (0, 2, 4…)'),
+        ], 'auto', self._repair_opts_changed)
+        self.repair_bad_spin = _dspin(
+            0.05, 3.0, 0.05, 2, float(self.cfg.get('repair_bad_thr', 0.35)), self._repair_opts_changed,
+            tip='假帧破损分阈值（S_fused）：仅修破损帧 100% 强制走 GIMM-VFI-R-P。')
+        self.repair_hint = _hint(wrap=True)
+        for item in (FieldRow('修复策略', self.repair_strategy_combo),
+                     FieldRow('假帧相位', self.repair_parity_combo),
+                     FieldRow('破损阈值', self.repair_bad_spin, '越高越保守'),
+                     self.repair_hint):
+            rep_lay.addWidget(item)
         card.add(self._rhythm_repair_box)
 
-        # 按配置初始化四段式状态与预设
         self._restore_rhythm_controls()
         return card
 
@@ -1099,49 +971,24 @@ class MainWindow(QMainWindow):
 
     def _build_output_card(self) -> Card:
         card = Card('输出设置', 'MP4')
-        out_row = QHBoxLayout()
-        out_row.setSpacing(6)
         self.output_edit = DropEdit('输出路径 · 自动命名')
         self.output_edit.clicked.connect(self._choose_output)
-        out_row.addWidget(self.output_edit, 1)
-        pick = QPushButton('浏览')
-        pick.setToolTip('选择输出路径')
-        pick.clicked.connect(self._choose_output)
-        out_row.addWidget(pick)
-        card.add_layout(out_row)
+        pick = _btn('浏览', self._choose_output, tip='选择输出路径')
+        card.add(_row_box((self.output_edit, 1), pick, spacing=6))
 
-        self.encoder_combo = QComboBox()
-        self.encoder_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.encoder_combo.setMinimumContentsLength(8)
-        self.encoder_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        for key, label in config.ENCODER_LABELS.items():
-            self.encoder_combo.addItem(label, key)
-        saved_enc = str(self.cfg.get('encoder') or 'hevc_nvenc')
-        enc_idx = self.encoder_combo.findData(saved_enc)
-        if enc_idx >= 0:
-            self.encoder_combo.setCurrentIndex(enc_idx)
-        self.encoder_combo.currentIndexChanged.connect(self._encoder_changed)
+        self.encoder_combo = _combo(
+            config.ENCODER_LABELS.items(), str(self.cfg.get('encoder') or 'hevc_nvenc'),
+            self._encoder_changed, min_chars=8, ignored_h=True)
         card.add(FieldRow('编码器', self.encoder_combo))
 
-        cq_box = QWidget()
-        cq_row = QHBoxLayout(cq_box)
-        cq_row.setContentsMargins(0, 0, 0, 0)
-        cq_row.setSpacing(8)
-        self.cq_spin = QSpinBox()
-        self.cq_spin.setMaximumWidth(96)
         spec = config.ENCODER_SPECS.get(
             str(self.encoder_combo.currentData() or 'hevc_nvenc'),
             config.ENCODER_SPECS['hevc_nvenc'])
-        self.cq_spin.setRange(spec[3], spec[4])
-        self.cq_spin.setValue(max(spec[3], min(spec[4], int(self.cfg.get('cq', spec[2])))))
-        self.cq_spin.setToolTip('数值越小画质越清晰、文件体积越大')
-        self.cq_spin.valueChanged.connect(self._cq_changed)
-        cq_row.addWidget(self.cq_spin)
-        self.cq_hint = QLabel(f'{spec[1]} · 参考 {spec[2]}')
-        self.cq_hint.setObjectName('CardHint')
-        self.cq_hint.setToolTip('参考值等效于 x264 crf 24，数值越小越清晰')
-        cq_row.addWidget(self.cq_hint, 1)
-        card.add(FieldRow('质量参数', cq_box))
+        self.cq_spin = _spin(
+            spec[3], spec[4], max(spec[3], min(spec[4], int(self.cfg.get('cq', spec[2])))),
+            self._cq_changed, tip='数值越小画质越清晰、文件体积越大', max_w=96)
+        self.cq_hint = _hint(f'{spec[1]} · 参考 {spec[2]}', tip='参考值等效于 x264 crf 24，数值越小越清晰')
+        card.add(FieldRow('质量参数', _row_box(self.cq_spin, (self.cq_hint, 1), spacing=8)))
         return card
 
     def _encoder_changed(self, *_args) -> None:
@@ -1163,161 +1010,88 @@ class MainWindow(QMainWindow):
     def _build_curve_card(self) -> Card:
         card = Card('帧率时间线')
         card.setObjectName('TimelineCard')
-        self.diff_check = QCheckBox('差值放大 ×16')
-        self.diff_check.setToolTip('在时间线里显示 |帧n − 帧n-1| 的差分图')
-        self.diff_check.toggled.connect(lambda _v: self._show_frame_at(self._pinned_moment))
-        self.prev_frame_btn = QPushButton('◀')
-        self.prev_frame_btn.setToolTip('上一帧')
-        self.prev_frame_btn.clicked.connect(lambda: self._step_frame(-1))
-        self.next_frame_btn = QPushButton('▶')
-        self.next_frame_btn.setToolTip('下一帧')
-        self.next_frame_btn.clicked.connect(lambda: self._step_frame(+1))
-        self.edit_regions_btn = QPushButton('区间编辑')
-        self.edit_regions_btn.setCheckable(True)
-        self.edit_regions_btn.setEnabled(False)
-        self.edit_regions_btn.setToolTip(
-            '开启后可在曲线上直接拖拽框选区间或拖动边界（自动吸附红线转场）。\n'
-            '未开启时也可按住 Shift + 左键拖拽快速新建区间。')
-        self.edit_regions_btn.toggled.connect(self._toggle_region_edit)
-        self.ui_box_btn = QPushButton('框选 UI')
-        self.ui_box_btn.setCheckable(True)
-        self.ui_box_btn.setEnabled(False)
-        self.ui_box_btn.setToolTip(
-            '开启后在预览画面上左键拖拽框选 60fps UI / 血条 / 字幕区域（支持多框）。\n'
-            '右键点击某个框可直接删除该框；按 Ctrl+Z 撤销最后画的一个框。\n'
-            '渲染时仅在框内检测到 60fps 独立变化时才贴回原帧，无 UI 镜头自动不生效。')
-        self.ui_box_btn.toggled.connect(self._toggle_ui_box_mode)
-        self.export_btn = QPushButton('导出调度表')
-        self.export_btn.setEnabled(False)
-        self.export_btn.clicked.connect(self._export_schedule)
-        self.analyze_btn = QPushButton('分析画面')
-        self.analyze_btn.clicked.connect(self._start_analysis)
-        for widget in (self.prev_frame_btn, self.next_frame_btn,
-                       self.diff_check, self.edit_regions_btn,
-                       self.ui_box_btn, self.export_btn, self.analyze_btn):
-            widget.setObjectName('Ghost')
-            card.header.addWidget(widget)
+        self.diff_check = _check('差值放大 ×16', False, lambda _v: self._show_frame_at(self._pinned_moment),
+                                 tip='在时间线里显示 |帧n − 帧n-1| 的差分图')
+        self.prev_frame_btn = _btn('◀', lambda: self._step_frame(-1), name='Ghost', tip='上一帧')
+        self.next_frame_btn = _btn('▶', lambda: self._step_frame(+1), name='Ghost', tip='下一帧')
+        self.edit_regions_btn = _btn(
+            '区间编辑', self._toggle_region_edit, name='Ghost', checkable=True, enabled=False,
+            tip='开启后可在曲线上拖拽框选区间或拖动边界（自动吸附红线转场）；未开启时可按 Shift+左键拖拽。')
+        self.ui_box_btn = _btn(
+            '框选 UI', self._toggle_ui_box_mode, name='Ghost', checkable=True, enabled=False,
+            tip='在预览画面上左键拖拽框选 60fps UI/血条/字幕；右键删框，Ctrl+Z 撤销。')
+        self.export_btn = _btn('导出调度表', self._export_schedule, name='Ghost', enabled=False)
+        self.analyze_btn = _btn('分析画面', self._start_analysis, name='Ghost')
+        self.diff_check.setObjectName('Ghost')
+        for w in (self.prev_frame_btn, self.next_frame_btn, self.diff_check,
+                  self.edit_regions_btn, self.ui_box_btn, self.export_btn, self.analyze_btn):
+            card.header.addWidget(w)
 
         body = card.body()
         body.addWidget(divider())
         self.curve = CurveView()
-        self.curve.hovered.connect(self._curve_hover)
-        self.curve.clicked.connect(self._curve_click)
-        self.curve.regionCreated.connect(self._on_region_created)
-        self.curve.regionSelected.connect(self._on_region_selected)
-        self.curve.regionMoved.connect(self._on_region_moved)
-        self.curve.uiBoxAdded.connect(self._on_ui_box_added)
-        self.curve.uiBoxRemoved.connect(self._on_ui_box_removed)
+        for sig, slot in (
+            (self.curve.hovered, self._curve_hover),
+            (self.curve.clicked, self._curve_click),
+            (self.curve.regionCreated, self._on_region_created),
+            (self.curve.regionSelected, self._on_region_selected),
+            (self.curve.regionMoved, self._on_region_moved),
+            (self.curve.uiBoxAdded, self._on_ui_box_added),
+            (self.curve.uiBoxRemoved, self._on_ui_box_removed),
+        ):
+            sig.connect(slot)
         self._fetcher = FrameFetcher(self)
         self._fetcher.ready.connect(self._frame_ready)
         self._fetcher.failed.connect(lambda _i: self.curve.set_loading(False))
         body.addWidget(self.curve, 1)
 
-        # ---- 伪 60fps 自动检出横幅（仅检出时显示，正常视频完全隐藏零干扰）----
-        self.forensics_banner = QWidget()
-        fb_row = QHBoxLayout(self.forensics_banner)
-        fb_row.setContentsMargins(6, 4, 6, 4)
-        fb_row.setSpacing(6)
-        self.forensics_label = QLabel('')
-        self.forensics_label.setObjectName('CardHint')
+        self.forensics_label = _hint()
         self.forensics_label.setStyleSheet(f'color: {C["warn"]}; font-weight: 600;')
-        fb_row.addWidget(self.forensics_label, 1)
-
-        self.forensics_fix_all_btn = QPushButton('一键全量修复')
-        self.forensics_fix_all_btn.setObjectName('Ghost')
-        self.forensics_fix_all_btn.setToolTip(
-            '切至「伪60修复（全量重补）」并自动选用「混合路由（RIFE + GIMM-VFI-R-P）」。')
-        self.forensics_fix_all_btn.clicked.connect(
-            lambda: self._apply_quick_repair('drop_parity'))
-        fb_row.addWidget(self.forensics_fix_all_btn)
-
-        self.forensics_fix_bad_btn = QPushButton('仅修破损帧(GIMM)')
-        self.forensics_fix_bad_btn.setObjectName('Ghost')
-        self.forensics_fix_bad_btn.setToolTip(
-            '只重补破损最严重的假帧并 100% 强制走 GIMM-VFI-R-P，其余好帧原样保留！')
-        self.forensics_fix_bad_btn.clicked.connect(
-            lambda: self._apply_quick_repair('bad_only'))
-        fb_row.addWidget(self.forensics_fix_bad_btn)
-
-        self.forensics_jump_btn = QPushButton('定位烂帧')
-        self.forensics_jump_btn.setObjectName('Ghost')
-        self.forensics_jump_btn.setToolTip('从当前时间线位置跳转到下一处破损假帧')
-        self.forensics_jump_btn.clicked.connect(self._jump_next_bad_frame)
-        fb_row.addWidget(self.forensics_jump_btn)
-
-        self.forensics_close_btn = QPushButton('×')
-        self.forensics_close_btn.setObjectName('Ghost')
-        self.forensics_close_btn.setFixedWidth(26)
-        self.forensics_close_btn.setToolTip('忽略本次提示')
-        self.forensics_close_btn.clicked.connect(self._dismiss_forensics_banner)
-        fb_row.addWidget(self.forensics_close_btn)
-
+        self.forensics_fix_all_btn = _btn(
+            '一键全量修复', lambda: self._apply_quick_repair('drop_parity'), name='Ghost',
+            tip='切至「伪60修复（全量重补）」并自动选用「混合路由（RIFE + GIMM-VFI-R-P）」。')
+        self.forensics_fix_bad_btn = _btn(
+            '仅修破损帧(GIMM)', lambda: self._apply_quick_repair('bad_only'), name='Ghost',
+            tip='只重补破损最严重的假帧并 100% 强制走 GIMM-VFI-R-P，其余好帧原样保留！')
+        self.forensics_jump_btn = _btn('定位烂帧', self._jump_next_bad_frame, name='Ghost', tip='跳转到下一处破损假帧')
+        self.forensics_close_btn = _btn('×', self._dismiss_forensics_banner, name='Ghost', tip='忽略本次提示', fixed_w=26)
+        self.forensics_banner = _row_box(
+            (self.forensics_label, 1), self.forensics_fix_all_btn,
+            self.forensics_fix_bad_btn, self.forensics_jump_btn, self.forensics_close_btn,
+            spacing=6, margins=(6, 4, 6, 4))
         self.forensics_banner.setVisible(False)
         card.add(self.forensics_banner)
 
-        # ---- 紧凑单行手动区间编辑条（无区间且未开编辑态时隐藏）----
-        self.override_bar = QWidget()
-        ov_row = QHBoxLayout(self.override_bar)
-        ov_row.setContentsMargins(0, 2, 0, 0)
-        ov_row.setSpacing(6)
         self.ov_combo = QComboBox()
         self.ov_combo.setMinimumWidth(190)
         self.ov_combo.currentIndexChanged.connect(self._ov_combo_changed)
-        ov_row.addWidget(self.ov_combo, 1)
-
-        self.ov_mode = QComboBox()
-        for key, label in (
-            ('native', '原帧率（全保留）'),
-            ('auto', '自动（不限上限）'),
-            ('cap', '指定上限'),
-            ('static', '强制静止'),
-        ):
-            self.ov_mode.addItem(label, key)
-        self.ov_mode.currentIndexChanged.connect(self._ov_mode_changed)
-        ov_row.addWidget(self.ov_mode)
-
-        self.ov_fps_spin = QDoubleSpinBox()
-        self.ov_fps_spin.setRange(1.0, 240.0)
-        self.ov_fps_spin.setDecimals(2)
-        self.ov_fps_spin.setSingleStep(1.0)
-        self.ov_fps_spin.setSuffix(' fps')
-        self.ov_fps_spin.setValue(30.0)
-        self.ov_fps_spin.valueChanged.connect(self._ov_fps_changed)
-        ov_row.addWidget(self.ov_fps_spin)
-
-        self.ov_del_btn = QPushButton('删除')
-        self.ov_del_btn.setObjectName('Ghost')
-        self.ov_del_btn.clicked.connect(self._ov_delete_selected)
-        ov_row.addWidget(self.ov_del_btn)
-
-        self.ov_clear_btn = QPushButton('清空')
-        self.ov_clear_btn.setObjectName('Ghost')
-        self.ov_clear_btn.clicked.connect(self._ov_clear_all)
-        ov_row.addWidget(self.ov_clear_btn)
-
+        self.ov_mode = _combo([
+            ('native', '原帧率（全保留）'), ('auto', '自动（不限上限）'),
+            ('cap', '指定上限'), ('static', '强制静止'),
+        ], 'native', self._ov_mode_changed)
+        self.ov_fps_spin = _dspin(1.0, 240.0, 1.0, 2, 30.0, self._ov_fps_changed, suffix=' fps')
+        self.ov_del_btn = _btn('删除', self._ov_delete_selected, name='Ghost')
+        self.ov_clear_btn = _btn('清空', self._ov_clear_all, name='Ghost')
+        self.override_bar = _row_box(
+            (self.ov_combo, 1), self.ov_mode, self.ov_fps_spin, self.ov_del_btn, self.ov_clear_btn,
+            spacing=6, margins=(0, 2, 0, 0))
         self.override_bar.setVisible(False)
         card.add(self.override_bar)
 
         details = QHBoxLayout()
-        self.curve_hint = QLabel('')
-        self.curve_hint.setObjectName('CardHint')
+        self.curve_hint = _hint()
+        self.hover_label = _hint()
         details.addWidget(self.curve_hint)
         details.addStretch(1)
-        self.hover_label = QLabel('')
-        self.hover_label.setObjectName('CardHint')
         details.addWidget(self.hover_label)
         card.add_layout(details)
         body.addWidget(divider())
 
         stats = QHBoxLayout()
         stats.setSpacing(10)
-        self.tile_out = StatTile('输出帧数')
-        self.tile_keep = StatTile('保留原帧')
-        self.tile_insert = StatTile('插值帧')
-        self.tile_frozen = StatTile('转场冻结')
-        self.tile_time = StatTile('预计耗时')
-        for tile in (self.tile_out, self.tile_keep, self.tile_insert,
-                     self.tile_frozen, self.tile_time):
+        self.tile_out, self.tile_keep, self.tile_insert, self.tile_frozen, self.tile_time = (
+            StatTile(t) for t in ('输出帧数', '保留原帧', '插值帧', '转场冻结', '预计耗时'))
+        for tile in (self.tile_out, self.tile_keep, self.tile_insert, self.tile_frozen, self.tile_time):
             stats.addWidget(tile, 1)
         card.add_layout(stats)
         return card
@@ -1328,30 +1102,16 @@ class MainWindow(QMainWindow):
         row.setSpacing(8)
         self.status_label = QLabel('等待导入视频')
         self.status_label.setObjectName('Mono')
-        row.addWidget(self.status_label)
         self.spinner = Spinner(self)
+        self.log_btn = _btn('查看日志', self._set_log_visible, checkable=True)
+        self.open_dir_btn = _btn('打开输出目录', self._open_output_dir)
+        self.cancel_btn = _btn('取消', self._cancel_run, name='Danger', enabled=False)
+        self.run_btn = _btn('开始补帧', self._start_run, name='Primary', min_w=132)
+        row.addWidget(self.status_label)
         row.addWidget(self.spinner)
         row.addStretch(1)
-
-        self.log_btn = QPushButton('查看日志')
-        self.log_btn.setCheckable(True)
-        self.log_btn.toggled.connect(self._set_log_visible)
-        row.addWidget(self.log_btn)
-        self.open_dir_btn = QPushButton('打开输出目录')
-        self.open_dir_btn.clicked.connect(self._open_output_dir)
-        row.addWidget(self.open_dir_btn)
-
-        self.cancel_btn = QPushButton('取消')
-        self.cancel_btn.setObjectName('Danger')
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._cancel_run)
-        row.addWidget(self.cancel_btn)
-
-        self.run_btn = QPushButton('开始补帧')
-        self.run_btn.setObjectName('Primary')
-        self.run_btn.setMinimumWidth(132)
-        self.run_btn.clicked.connect(self._start_run)
-        row.addWidget(self.run_btn)
+        for w in (self.log_btn, self.open_dir_btn, self.cancel_btn, self.run_btn):
+            row.addWidget(w)
         card.add_layout(row)
 
         self.progress = QProgressBar()
@@ -1360,10 +1120,7 @@ class MainWindow(QMainWindow):
         self.progress.setTextVisible(False)
         card.add(self.progress)
 
-        # 未用调度表时的醒目提示（不再只是一行日志）
-        self.run_hint = QLabel('')
-        self.run_hint.setObjectName('CardHint')
-        self.run_hint.setWordWrap(True)
+        self.run_hint = _hint(wrap=True)
         self.run_hint.setVisible(False)
         card.add(self.run_hint)
         return card
@@ -1928,10 +1685,9 @@ class MainWindow(QMainWindow):
             return
         if self._analysis_proc:
             return
-        try:
-            command = media.analysis_command(self.info.path)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, '无法分析', str(exc))
+        python = self._python_exe()
+        if not python:
+            QMessageBox.warning(self, '无法分析', '未找到可用的 Python / CUDA 运行环境。')
             return
         self._analysis_diffs = []
         self._analysis_u = []
@@ -1947,45 +1703,34 @@ class MainWindow(QMainWindow):
         self._analysis_flow_p98 = []
         self._analysis_forensics = None
         self._analysis_buf = LineBuffer()
-        self._analysis_csv = None
-        self._analysis_forensics_csv = None
-        # 优先走引擎（NVDEC + CUDA 差分，和渲染同一把尺子，实测快 1.6x）
-        python = self._python_exe()
-        if python and not self._force_ffmpeg_analysis:
-            self._analysis_backend = 'engine'
-            self._analysis_csv = analysis_store.diffs_path(self.info.path)
-            self._analysis_csv.parent.mkdir(parents=True, exist_ok=True)
-            if self.forensics_check.isChecked():
-                self._analysis_forensics_csv = analysis_store.forensics_path(self.info.path)
-            proc = QProcess(self)
-            proc.setWorkingDirectory(str(config.PROJECT))
-            proc.setProcessChannelMode(QProcess.SeparateChannels)
-            _quiet(proc)
-            proc.readyReadStandardOutput.connect(self._analysis_stdout)
-            proc.readyReadStandardError.connect(self._analysis_stderr)
-            proc.finished.connect(self._analysis_finished)
-            argv = analyze_engine.command(
-                python, self.info.path, self._analysis_csv,
-                forensics_csv=self._analysis_forensics_csv)
-            proc.start(argv[0], argv[1:])
-            self._analysis_proc = proc
-            self._analysis_started = time.perf_counter()
-            self._append_log(
-                '分析后端：引擎（NVDEC + CUDA 全分辨率'
-                + (' + GPU 伪60鉴伪' if self._analysis_forensics_csv else '') + '）')
-            self.spinner.start()
-            self._busy_start('分析中…')
-            self._busy_started = time.perf_counter()
-            if not getattr(self, '_busy_linked', False):
-                self._busy_timer.timeout.connect(self._tick_busy)
-                self._busy_linked = True
-            self._busy_timer.start()
-            return
-        self._analysis_backend = 'ffmpeg'
         self._analysis_err = LineBuffer()
+        self._analysis_csv = analysis_store.diffs_path(self.info.path)
+        self._analysis_csv.parent.mkdir(parents=True, exist_ok=True)
+        self._analysis_forensics_csv = (
+            analysis_store.forensics_path(self.info.path)
+            if self.forensics_check.isChecked() else None
+        )
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(config.PROJECT))
+        proc.setProcessChannelMode(QProcess.SeparateChannels)
+        _quiet(proc)
+        proc.readyReadStandardOutput.connect(self._analysis_stdout)
+        proc.readyReadStandardError.connect(self._analysis_stderr)
+        proc.finished.connect(self._analysis_finished)
+        proc.errorOccurred.connect(lambda err: self._append_log(f'分析进程异常：{err}'))
+        argv = analyze_engine.command(
+            python, self.info.path, self._analysis_csv,
+            forensics_csv=self._analysis_forensics_csv)
+        proc.start(argv[0], argv[1:])
+        self._analysis_proc = proc
         self._analysis_started = time.perf_counter()
         self.analyze_btn.setEnabled(False)
         self.analyze_btn.setText('分析中…')
+        self.status_label.setText('正在分析画面…')
+        self.curve.set_empty_message('正在分析画面', '可在底部查看进度。')
+        self._append_log(
+            '分析后端：引擎（NVDEC + CUDA 全分辨率'
+            + (' + GPU 伪60鉴伪' if self._analysis_forensics_csv else '') + '）')
         self.spinner.start()
         self._busy_start('分析中…')
         self._busy_started = time.perf_counter()
@@ -1993,58 +1738,29 @@ class MainWindow(QMainWindow):
             self._busy_timer.timeout.connect(self._tick_busy)
             self._busy_linked = True
         self._busy_timer.start()
-        self.status_label.setText('正在分析画面…')
-        self.curve.set_empty_message('正在分析画面', '可在底部查看进度。')
-        self._append_log('开始分析：480p 逐帧差异 + 转场统计…')
-
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.SeparateChannels)
-        _quiet(proc)
-        proc.readyReadStandardOutput.connect(self._analysis_stdout)
-        proc.readyReadStandardError.connect(self._analysis_stderr)
-        proc.finished.connect(self._analysis_finished)
-        proc.errorOccurred.connect(
-            lambda err: self._append_log(f'分析进程异常：{err}'))
-        proc.start(command[0], command[1:])
-        self._analysis_proc = proc
 
     def _analysis_stdout(self) -> None:
         if not self._analysis_proc:
             return
         for line in self._analysis_buf.feed(bytes(self._analysis_proc.readAllStandardOutput())):
-            if self._analysis_backend == 'engine':
-                if line.startswith('ANALYZE_PROGRESS '):
-                    try:
-                        import json
-                        event = json.loads(line.split(' ', 1)[1])
-                        total = self.info.frames if self.info else 0
-                        if total:
-                            self._busy_end()
-                            self.progress.setValue(
-                                min(1000, int(1000 * event.get('index', 0) / total)))
-                    except ValueError:
-                        pass
-                continue
-            parsed = media.parse_signal_line(line)
-            if parsed is None:
-                continue
-            key, value = parsed
-            if key == 'YAVG':
-                self._analysis_diffs.append(value)
-            elif key == 'UAVG':
-                self._analysis_u.append(value)
-            elif key == 'VAVG':
-                self._analysis_v.append(value)
+            if line.startswith('ANALYZE_PROGRESS '):
+                try:
+                    import json
+                    event = json.loads(line.split(' ', 1)[1])
+                    total = self.info.frames if self.info else 0
+                    if total:
+                        self._busy_end()
+                        self.progress.setValue(
+                            min(1000, int(1000 * event.get('index', 0) / total)))
+                except ValueError:
+                    pass
 
     def _analysis_stderr(self) -> None:
         if not self._analysis_proc:
             return
         for line in self._analysis_err.feed(bytes(self._analysis_proc.readAllStandardError())):
-            frame = media.parse_progress_line(line)
-            if frame is not None and self.info and self.info.frames:
-                self._busy_end()          # 有进度就切回确定模式
-                self.progress.setValue(
-                    min(1000, int(1000 * frame / max(1, self.info.frames))))
+            if line.strip():
+                self._append_log(f'[分析] {line.strip()}')
 
     def _analysis_finished(self, code: int, _status) -> None:
         proc, self._analysis_proc = self._analysis_proc, None
@@ -2057,44 +1773,33 @@ class MainWindow(QMainWindow):
         self.analyze_btn.setText('分析画面')
         elapsed = time.perf_counter() - self._analysis_started
 
-        if self._analysis_backend == 'engine':
-            data = self._read_engine_csv()
-            if code == 0 and len(data.diffs) >= 10:
-                self._analysis_diffs = data.diffs
-                self._analysis_u = list(data.chroma)
-                self._analysis_v = [0.0] * len(data.diffs)
-                self._analysis_box = data.box_diffs
-                self._analysis_peak = data.peak_tiles
-                self._analysis_signed = data.signed_diffs
-                self._analysis_anchor = data.anchor_peaks
-                self._analysis_flow_res = data.flow_res
-                self._analysis_cam_mag = data.cam_mag
-                self._analysis_cam_jerk = data.cam_jerk
-                self._analysis_flow_valid = data.flow_valid
-                self._analysis_flow_p98 = data.flow_p98
-                f_path, self._analysis_forensics_csv = self._analysis_forensics_csv, None
-                self._last_saved_forensics_csv = f_path
-                self._analysis_forensics = (
-                    analyze_engine.read_forensics(f_path) if f_path is not None else None)
-                self._forensics_dismissed = False
-                self._forensics_bad_frames = []
-                self._apply_analysis(elapsed, 'engine')
-                return
-            # 引擎不可用（显卡/驱动/依赖缺失）→ 退回 ffmpeg，别让用户卡死
-            self._append_log('引擎分析失败，回退到 ffmpeg（480p）')
-            self._force_ffmpeg_analysis = True
-            self._start_analysis()
-            return
-
-        if code != 0 or len(self._analysis_diffs) < 10:
+        data = self._read_engine_csv()
+        if code != 0 or len(data.diffs) < 2:
             self.status_label.setText('分析失败')
             self.curve.set_empty_message('分析失败', '查看日志了解详情，或再次分析。')
-            self._append_log(f'分析失败（exit={code}，样本 {len(self._analysis_diffs)} 帧）')
+            self._append_log(f'引擎分析失败（exit={code}，样本 {len(data.diffs)} 帧）')
             return
-        self._apply_analysis(elapsed, 'ffmpeg')
+        self._analysis_diffs = data.diffs
+        self._analysis_u = list(data.chroma)
+        self._analysis_v = [0.0] * len(data.diffs)
+        self._analysis_box = data.box_diffs
+        self._analysis_peak = data.peak_tiles
+        self._analysis_signed = data.signed_diffs
+        self._analysis_anchor = data.anchor_peaks
+        self._analysis_flow_res = data.flow_res
+        self._analysis_cam_mag = data.cam_mag
+        self._analysis_cam_jerk = data.cam_jerk
+        self._analysis_flow_valid = data.flow_valid
+        self._analysis_flow_p98 = data.flow_p98
+        f_path, self._analysis_forensics_csv = self._analysis_forensics_csv, None
+        self._last_saved_forensics_csv = f_path
+        self._analysis_forensics = (
+            analyze_engine.read_forensics(f_path) if f_path is not None else None)
+        self._forensics_dismissed = False
+        self._forensics_bad_frames = []
+        self._apply_analysis(elapsed, 'engine')
 
-    def _apply_analysis(self, elapsed: float, backend: str) -> None:
-        self._force_ffmpeg_analysis = False
+    def _apply_analysis(self, elapsed: float, backend: str = 'engine') -> None:
         n = min(len(self._analysis_diffs), len(self._analysis_u), len(self._analysis_v))
         self.analysis = media.Analysis(
             diffs=self._analysis_diffs,
@@ -2132,9 +1837,8 @@ class MainWindow(QMainWindow):
             )
             if saved is not None:
                 self._append_log(f'已保存分析历史缓存：{saved.name}')
-        rule = ('引擎·全分辨率双通道（B0+B2）' if (backend == 'engine' and self._analysis_flow_res) else
-                '引擎·全分辨率多特征' if (backend == 'engine' and self._analysis_box) else
-                '引擎·全分辨率' if backend == 'engine' else 'ffmpeg·480p')
+        rule = ('引擎·全分辨率双通道（B0+B2）' if self._analysis_flow_res else
+                '引擎·全分辨率多特征' if self._analysis_box else '引擎·全分辨率')
         self.status_label.setText(f'分析完成 · {elapsed:.1f}s')
         self._append_log(
             f'分析完成：{len(self._analysis_diffs) + 1} 帧 / {elapsed:.1f}s · {rule}')

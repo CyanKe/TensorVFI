@@ -128,7 +128,7 @@ class FrameFetcher(QObject):
         proc.start(ffmpeg, ['-v', 'error', '-nostdin',
                             '-ss', f'{pre:.6f}', '-i', path,
                             '-vf', f'scale={width}:{height},format=yuv444p',
-                            '-vsync', '0', '-frames:v', '2',
+                            '-fps_mode', 'passthrough', '-frames:v', '2',
                             '-f', 'rawvideo', '-pix_fmt', 'yuv444p', 'pipe:1'])
         self._proc = proc
 

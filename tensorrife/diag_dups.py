@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tensorrife import schedule_build as sb
-from tensorrife.adapters import analyze_ffmpeg
+from tensorrife.adapters import analyze_engine
 
 NEAR_ZERO = 0.30      # 算"近重复"的差值上限
 STATIC_LOCAL = 2.00   # local p90 低于它 → 认为是真静止场景
@@ -183,7 +183,14 @@ def main() -> int:
     ap.add_argument('--compare', action='store_true', help='同时给出全局/自适应两份诊断')
     args = ap.parse_args()
 
-    diffs = analyze_ffmpeg.analyze(args.input)
+    if args.input.suffix.lower() == '.csv':
+        diffs = analyze_engine.read_analysis(args.input).diffs
+    else:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            csv_tmp = Path(td) / 'diffs.csv'
+            subprocess.run(analyze_engine.command(sys.executable, args.input, csv_tmp), check=True)
+            diffs = analyze_engine.read_analysis(csv_tmp).diffs
     if not diffs:
         raise SystemExit('拿不到差分序列')
     print(f'  {args.input.name}: {len(diffs)} 个间隙')

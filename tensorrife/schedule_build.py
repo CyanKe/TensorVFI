@@ -378,8 +378,16 @@ def main() -> int:
     ap.add_argument('--csv', type=Path, help='按自适应结果写出调度表')
     args = ap.parse_args()
 
-    from .adapters import analyze_ffmpeg      # 适配器只在这里出现，build() 不依赖它
-    diffs, chroma = analyze_ffmpeg.analyze_av(args.input)
+    from .adapters import analyze_engine      # 适配器只在这里出现，build() 不依赖它
+    if args.input.suffix.lower() == '.csv':
+        ed = analyze_engine.read_analysis(args.input)
+    else:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            csv_tmp = Path(td) / 'diffs.csv'
+            subprocess.run(analyze_engine.command(sys.executable, args.input, csv_tmp), check=True)
+            ed = analyze_engine.read_analysis(csv_tmp)
+    diffs, chroma = ed.diffs, ed.chroma
     if not diffs:
         raise SystemExit('没拿到差分序列')
     print(f'  {args.input.name}: {len(diffs)} 个间隙  '

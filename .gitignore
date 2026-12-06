@@ -44,13 +44,9 @@ config.json
 *.cubin
 *.zero_copy.h264
 
-# 基准测试数据、第三方克隆与本地标注（含本机私有路径）
-bench/video/
-bench/dataset_scan_cache/
-bench/dataset_labels.json
-bench/flow_bench/third_party/
-bench/flow_bench/models/
-bench/flow_bench/results/
+# 非运行时基准测试、实验脚本与标注工具（保留本机本地文件，不进主仓库）
+bench/
+tools/
 
 # DRBA 本地产物与权重
 DRBA/drm/

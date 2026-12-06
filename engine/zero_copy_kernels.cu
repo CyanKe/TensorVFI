@@ -17,29 +17,6 @@ extern "C" __global__ void init_rife_static(float* input, int height, int width)
     input[10 * plane + idx] = 2.0f * inv_h;
 }
 
-extern "C" __global__ void pack_rgb_float(
-    float* input,
-    const unsigned char* r,
-    const unsigned char* g,
-    const unsigned char* b,
-    int width, int height, int padded_height, int pitch, int dst_plane_offset) {
-    const int plane = padded_height * width;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= plane) return;
-    const int x = idx % width;
-    const int y = idx / width;
-    float rv = 0.0f, gv = 0.0f, bv = 0.0f;
-    if (y < height) {
-        const int src = y * pitch + x;
-        rv = r[src] * (1.0f / 255.0f);
-        gv = g[src] * (1.0f / 255.0f);
-        bv = b[src] * (1.0f / 255.0f);
-    }
-    input[(dst_plane_offset + 0) * plane + idx] = rv;
-    input[(dst_plane_offset + 1) * plane + idx] = gv;
-    input[(dst_plane_offset + 2) * plane + idx] = bv;
-}
-
 __device__ __forceinline__ unsigned char clamp_u8(float value) {
     // 必须四舍五入：直接强转是截断，平均会吃掉 0.5 个码值，
     // 插值帧就会比原帧暗半个码值（色阶断层 / 交替闪烁的来源）。
@@ -52,15 +29,6 @@ __device__ __forceinline__ float clamp01(float value) {
 
 __device__ __forceinline__ float clamp_range(float value, float low, float high) {
     return min(high, max(low, value));
-}
-
-__device__ __forceinline__ void yuv_from_rgb(float r, float g, float b,
-                                              unsigned char& yy,
-                                              float& uu, float& vv) {
-    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-    yy = clamp_u8(16.0f + 219.0f * y);
-    uu = (b - y) / 1.8556f;
-    vv = (r - y) / 1.5748f;
 }
 
 /* Convert R'G'B' in [0,1] to Y'CbCr with selectable matrix and range. */
@@ -94,51 +62,6 @@ __device__ __forceinline__ void yuv_to_rgb_params(
     r = y + 2.0f * (1.0f - kr) * v;
     b = y + 2.0f * (1.0f - kb) * u;
     g = (y - kr * r - kb * b) / (1.0f - kr - kb);
-}
-
-extern "C" __global__ void rgb8_to_nv12(
-    unsigned char* nv12,
-    const unsigned char* r,
-    const unsigned char* g,
-    const unsigned char* b,
-    int width, int height, int pitch) {
-    const int cx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int cy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (cx >= (width >> 1) || cy >= (height >> 1)) return;
-
-    const int x = cx << 1;
-    const int y = cy << 1;
-    float y_values[4];
-    float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
-    for (int row = 0; row < 2; ++row) {
-        for (int col = 0; col < 2; ++col) {
-            const int src = (y + row) * pitch + (x + col);
-            const float rv = r[src] * (1.0f / 255.0f);
-            const float gv = g[src] * (1.0f / 255.0f);
-            const float bv = b[src] * (1.0f / 255.0f);
-            unsigned char yy;
-            float uu, vv;
-            yuv_from_rgb(rv, gv, bv, yy, uu, vv);
-            y_values[row * 2 + col] = yy;
-            rsum += rv;
-            gsum += gv;
-            bsum += bv;
-        }
-    }
-    nv12[(y + 0) * width + x + 0] = (unsigned char)y_values[0];
-    nv12[(y + 0) * width + x + 1] = (unsigned char)y_values[1];
-    nv12[(y + 1) * width + x + 0] = (unsigned char)y_values[2];
-    nv12[(y + 1) * width + x + 1] = (unsigned char)y_values[3];
-
-    const float avg_r = rsum * 0.25f;
-    const float avg_g = gsum * 0.25f;
-    const float avg_b = bsum * 0.25f;
-    unsigned char unused;
-    float uu, vv;
-    yuv_from_rgb(avg_r, avg_g, avg_b, unused, uu, vv);
-    const int uv_offset = width * height + cy * width + x;
-    nv12[uv_offset + 0] = clamp_u8(128.0f + 224.0f * uu);
-    nv12[uv_offset + 1] = clamp_u8(128.0f + 224.0f * vv);
 }
 
 /* NVDEC NV12 (8-bit) -> planar RGB float for RIFE. */
@@ -360,36 +283,6 @@ extern "C" __global__ void set_timestep(float* input, int plane, float t) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= plane) return;
     input[6 * plane + idx] = t;
-}
-
-// 采样计算两帧 Y 平面的平均绝对差，用于自动判定重复帧与转场。
-// step 是采样步长（x/y 同用），调用方按 resolution 选，保证采样点约 10 万个。
-extern "C" __global__ void y_absdiff_u8(
-    const unsigned char* cur, int cur_pitch,
-    const unsigned char* ref, int ref_pitch,
-    int width, int height, int step, unsigned long long* acc) {
-    const int w = width / step, h = height / step;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= w * h) return;
-    const int x = (idx % w) * step;
-    const int y = (idx / w) * step;
-    const int d = (int)cur[(size_t)y * cur_pitch + x] - (int)ref[(size_t)y * ref_pitch + x];
-    atomicAdd(acc, (unsigned long long)(d < 0 ? -d : d));
-}
-
-extern "C" __global__ void y_absdiff_u16(
-    const unsigned short* cur, int cur_pitch,
-    const unsigned short* ref, int ref_pitch,
-    int width, int height, int step, unsigned long long* acc) {
-    const int w = width / step, h = height / step;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= w * h) return;
-    const int x = (idx % w) * step;
-    const int y = (idx / w) * step;
-    // P010 是 MSB 对齐，右移 6 位还原成 10-bit 值
-    const int d = (int)(cur[(size_t)y * cur_pitch + x] >> 6)
-                - (int)(ref[(size_t)y * ref_pitch + x] >> 6);
-    atomicAdd(acc, (unsigned long long)(d < 0 ? -d : d));
 }
 
 // 采样计算两帧 UV 平面的平均绝对差（|ΔU| + |ΔV| 累加到一个累加器）。
@@ -693,9 +586,39 @@ extern "C" __global__ void pyr_down_2x_f32(
                              + src[sy1 * sw + sx] + src[sy1 * sw + sx1]);
 }
 
-// 3 级稀疏金字塔 IC-LK + 纹理筛选 + 反向光流一致性校验（每点 1 个 256 线程 block）
-// pts_out[pid * 5 + {0:px, 1:py, 2:qx, 3:qy, 4:ok}]
-extern "C" __global__ void pyrlk_track_fb(
+__device__ __forceinline__ void b2_reduce1_256(float s_buf[][256], int ch, int tid) {
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_buf[ch][tid] += s_buf[ch][tid + s];
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void b2_reduce2_256(float s_buf[][256], int c0, int c1, int tid) {
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_buf[c0][tid] += s_buf[c0][tid + s];
+            s_buf[c1][tid] += s_buf[c1][tid + s];
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void b2_reduce3_256(float s_buf[][256], int tid) {
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_buf[0][tid] += s_buf[0][tid + s];
+            s_buf[1][tid] += s_buf[1][tid + s];
+            s_buf[2][tid] += s_buf[2][tid + s];
+        }
+        __syncthreads();
+    }
+}
+
+template <bool EXT>
+__device__ __forceinline__ void pyrlk_track_fb_impl(
     const float* __restrict__ p0, const float* __restrict__ c0, int w0, int h0,
     const float* __restrict__ p1, const float* __restrict__ c1, int w1, int h1,
     const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
@@ -703,9 +626,9 @@ extern "C" __global__ void pyrlk_track_fb(
     float* __restrict__ pts_out) {
     const int pid = blockIdx.x;
     const int tid = threadIdx.x;
-    const int n_pts = cols * rows;
-    if (pid >= n_pts) return;
+    if (pid >= cols * rows) return;
 
+    const int stride = EXT ? 6 : 5;
     const int pr = pid / cols;
     const int pc = pid % cols;
     const float base_x = (0.06f + 0.88f * ((float)pc / (float)max(1, cols - 1))) * (float)(w0 - 1);
@@ -719,11 +642,7 @@ extern "C" __global__ void pyrlk_track_fb(
     __shared__ float s_u, s_v, s_ok;
     __shared__ float s_gxx, s_gxy, s_gyy, s_det;
 
-    if (tid == 0) {
-        s_u = 0.0f;
-        s_v = 0.0f;
-        s_ok = 1.0f;
-    }
+    if (tid == 0) { s_u = 0.0f; s_v = 0.0f; s_ok = 1.0f; }
     __syncthreads();
 
     float gmag_local = 0.0f;
@@ -737,20 +656,15 @@ extern "C" __global__ void pyrlk_track_fb(
         gmag_local = sqrtf(gx * gx + gy * gy);
     }
     s_buf[0][tid] = gmag_local;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) s_buf[0][tid] += s_buf[0][tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) {
-        if ((s_buf[0][0] / 225.0f) < min_grad) {
-            s_ok = 0.0f;
-            pts_out[pid * 5 + 0] = base_x;
-            pts_out[pid * 5 + 1] = base_y;
-            pts_out[pid * 5 + 2] = base_x;
-            pts_out[pid * 5 + 3] = base_y;
-            pts_out[pid * 5 + 4] = 0.0f;
-        }
+    b2_reduce1_256(s_buf, 0, tid);
+    if (tid == 0 && (s_buf[0][0] / 225.0f) < min_grad) {
+        s_ok = 0.0f;
+        pts_out[pid * stride + 0] = base_x;
+        pts_out[pid * stride + 1] = base_y;
+        pts_out[pid * stride + 2] = base_x;
+        pts_out[pid * stride + 3] = base_y;
+        pts_out[pid * stride + 4] = 0.0f;
+        if (EXT) pts_out[pid * stride + 5] = 0.0f;
     }
     __syncthreads();
     if (s_ok < 0.5f) return;
@@ -770,10 +684,7 @@ extern "C" __global__ void pyrlk_track_fb(
         const float lx = base_x * scales[lvl];
         const float ly = base_y * scales[lvl];
 
-        if (tid == 0 && lvl < 2) {
-            s_u *= 2.0f;
-            s_v *= 2.0f;
-        }
+        if (tid == 0 && lvl < 2) { s_u *= 2.0f; s_v *= 2.0f; }
         __syncthreads();
 
         float tval = 0.0f, ix = 0.0f, iy = 0.0f;
@@ -789,15 +700,7 @@ extern "C" __global__ void pyrlk_track_fb(
         s_buf[0][tid] = ix * ix;
         s_buf[1][tid] = ix * iy;
         s_buf[2][tid] = iy * iy;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                s_buf[0][tid] += s_buf[0][tid + s];
-                s_buf[1][tid] += s_buf[1][tid + s];
-                s_buf[2][tid] += s_buf[2][tid + s];
-            }
-            __syncthreads();
-        }
+        b2_reduce3_256(s_buf, tid);
         if (tid == 0) {
             s_gxx = s_buf[0][0] + 1e-2f;
             s_gxy = s_buf[1][0];
@@ -818,23 +721,14 @@ extern "C" __global__ void pyrlk_track_fb(
             }
             s_buf[3][tid] = bx;
             s_buf[4][tid] = by;
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s) {
-                    s_buf[3][tid] += s_buf[3][tid + s];
-                    s_buf[4][tid] += s_buf[4][tid + s];
-                }
-                __syncthreads();
-            }
+            b2_reduce2_256(s_buf, 3, 4, tid);
             if (tid == 0) {
                 const float sum_bx = -s_buf[3][0];
                 const float sum_by = -s_buf[4][0];
-                float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
-                float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
-                du = fminf(fmaxf(du, -8.0f), 8.0f);
-                dv = fminf(fmaxf(dv, -8.0f), 8.0f);
-                s_u += du;
-                s_v += dv;
+                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
+                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
+                s_u += fminf(fmaxf(du, -8.0f), 8.0f);
+                s_v += fminf(fmaxf(dv, -8.0f), 8.0f);
             }
             __syncthreads();
         }
@@ -844,20 +738,18 @@ extern "C" __global__ void pyrlk_track_fb(
     const float qy = base_y + s_v;
     if (qx < 8.0f || qx > (float)(w0 - 9) || qy < 8.0f || qy > (float)(h0 - 9)) {
         if (tid == 0) {
-            pts_out[pid * 5 + 0] = base_x;
-            pts_out[pid * 5 + 1] = base_y;
-            pts_out[pid * 5 + 2] = qx;
-            pts_out[pid * 5 + 3] = qy;
-            pts_out[pid * 5 + 4] = 0.0f;
+            pts_out[pid * stride + 0] = base_x;
+            pts_out[pid * stride + 1] = base_y;
+            pts_out[pid * stride + 2] = qx;
+            pts_out[pid * stride + 3] = qy;
+            pts_out[pid * stride + 4] = 0.0f;
+            if (EXT) pts_out[pid * stride + 5] = 10.0f;
         }
         return;
     }
 
     __shared__ float s_ub, s_vb;
-    if (tid == 0) {
-        s_ub = -s_u;
-        s_vb = -s_v;
-    }
+    if (tid == 0) { s_ub = -s_u; s_vb = -s_v; }
     __syncthreads();
 
     float cval = 0.0f, cix = 0.0f, ciy = 0.0f;
@@ -873,15 +765,7 @@ extern "C" __global__ void pyrlk_track_fb(
     s_buf[0][tid] = cix * cix;
     s_buf[1][tid] = cix * ciy;
     s_buf[2][tid] = ciy * ciy;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            s_buf[0][tid] += s_buf[0][tid + s];
-            s_buf[1][tid] += s_buf[1][tid + s];
-            s_buf[2][tid] += s_buf[2][tid + s];
-        }
-        __syncthreads();
-    }
+    b2_reduce3_256(s_buf, tid);
     if (tid == 0) {
         s_gxx = s_buf[0][0] + 1e-2f;
         s_gxy = s_buf[1][0];
@@ -902,14 +786,7 @@ extern "C" __global__ void pyrlk_track_fb(
             }
             s_buf[3][tid] = bx;
             s_buf[4][tid] = by;
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s) {
-                    s_buf[3][tid] += s_buf[3][tid + s];
-                    s_buf[4][tid] += s_buf[4][tid + s];
-                }
-                __syncthreads();
-            }
+            b2_reduce2_256(s_buf, 3, 4, tid);
             if (tid == 0) {
                 const float sum_bx = -s_buf[3][0];
                 const float sum_by = -s_buf[4][0];
@@ -924,13 +801,29 @@ extern "C" __global__ void pyrlk_track_fb(
 
     if (tid == 0) {
         const float fb = hypotf(s_u + s_ub, s_v + s_vb);
-        const float ok = (s_det >= 1e-2f && fb < max_fb) ? 1.0f : 0.0f;
-        pts_out[pid * 5 + 0] = base_x;
-        pts_out[pid * 5 + 1] = base_y;
-        pts_out[pid * 5 + 2] = qx;
-        pts_out[pid * 5 + 3] = qy;
-        pts_out[pid * 5 + 4] = ok;
+        pts_out[pid * stride + 0] = base_x;
+        pts_out[pid * stride + 1] = base_y;
+        pts_out[pid * stride + 2] = qx;
+        pts_out[pid * stride + 3] = qy;
+        if (EXT) {
+            pts_out[pid * stride + 4] = (s_det >= 1e-2f && isfinite(fb)) ? 1.0f : 0.0f;
+            pts_out[pid * stride + 5] = fminf(fb, max_fb);
+        } else {
+            pts_out[pid * stride + 4] = (s_det >= 1e-2f && fb < max_fb) ? 1.0f : 0.0f;
+        }
     }
+}
+
+// 3 级稀疏金字塔 IC-LK + 纹理筛选 + 反向光流一致性校验（每点 1 个 256 线程 block）
+// pts_out[pid * 5 + {0:px, 1:py, 2:qx, 3:qy, 4:ok}]
+extern "C" __global__ void pyrlk_track_fb(
+    const float* __restrict__ p0, const float* __restrict__ c0, int w0, int h0,
+    const float* __restrict__ p1, const float* __restrict__ c1, int w1, int h1,
+    const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
+    int cols, int rows, float min_grad, float max_fb,
+    float* __restrict__ pts_out) {
+    pyrlk_track_fb_impl<false>(p0, c0, w0, h0, p1, c1, w1, h1, p2, c2, w2, h2,
+                               cols, rows, min_grad, max_fb, pts_out);
 }
 
 // 单 block 256 假设 GPU RANSAC 4-DOF 相似变换拟合 + 内点闭式最小二乘精修 + B2 截尾残差 + 原始位移 p98
@@ -1417,229 +1310,8 @@ extern "C" __global__ void pyrlk_track_fb_ext(
     const float* __restrict__ p2, const float* __restrict__ c2, int w2, int h2,
     int cols, int rows, float min_grad, float max_fb,
     float* __restrict__ pts_out) {
-    const int pid = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int n_pts = cols * rows;
-    if (pid >= n_pts) return;
-
-    const int pr = pid / cols;
-    const int pc = pid % cols;
-    const float base_x = (0.06f + 0.88f * ((float)pc / (float)max(1, cols - 1))) * (float)(w0 - 1);
-    const float base_y = (0.06f + 0.88f * ((float)pr / (float)max(1, rows - 1))) * (float)(h0 - 1);
-
-    const bool active = (tid < 225);
-    const int ox = active ? ((tid % 15) - 7) : 0;
-    const int oy = active ? ((tid / 15) - 7) : 0;
-
-    __shared__ float s_buf[5][256];
-    __shared__ float s_u, s_v, s_ok;
-    __shared__ float s_gxx, s_gxy, s_gyy, s_det;
-
-    if (tid == 0) {
-        s_u = 0.0f; s_v = 0.0f; s_ok = 1.0f;
-    }
-    __syncthreads();
-
-    float gmag_local = 0.0f;
-    if (active) {
-        const float x = base_x + (float)ox;
-        const float y = base_y + (float)oy;
-        const float gx = 0.5f * (b2_sample_bilinear(p0, w0, h0, x + 1.0f, y)
-                               - b2_sample_bilinear(p0, w0, h0, x - 1.0f, y));
-        const float gy = 0.5f * (b2_sample_bilinear(p0, w0, h0, x, y + 1.0f)
-                               - b2_sample_bilinear(p0, w0, h0, x, y - 1.0f));
-        gmag_local = sqrtf(gx * gx + gy * gy);
-    }
-    s_buf[0][tid] = gmag_local;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) s_buf[0][tid] += s_buf[0][tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) {
-        if ((s_buf[0][0] / 225.0f) < min_grad) {
-            s_ok = 0.0f;
-            pts_out[pid * 6 + 0] = base_x;
-            pts_out[pid * 6 + 1] = base_y;
-            pts_out[pid * 6 + 2] = base_x;
-            pts_out[pid * 6 + 3] = base_y;
-            pts_out[pid * 6 + 4] = 0.0f;
-            pts_out[pid * 6 + 5] = 0.0f;
-        }
-    }
-    __syncthreads();
-    if (s_ok < 0.5f) return;
-
-    const float* p_imgs[3] = {p0, p1, p2};
-    const float* c_imgs[3] = {c0, c1, c2};
-    const int ws[3] = {w0, w1, w2};
-    const int hs[3] = {h0, h1, h2};
-    const float scales[3] = {1.0f, 0.5f, 0.25f};
-    const int iters[3] = {5, 5, 6};
-
-    for (int lvl = 2; lvl >= 0; --lvl) {
-        const float* P = p_imgs[lvl];
-        const float* C = c_imgs[lvl];
-        const int W = ws[lvl];
-        const int H = hs[lvl];
-        const float lx = base_x * scales[lvl];
-        const float ly = base_y * scales[lvl];
-
-        if (tid == 0 && lvl < 2) { s_u *= 2.0f; s_v *= 2.0f; }
-        __syncthreads();
-
-        float tval = 0.0f, ix = 0.0f, iy = 0.0f;
-        if (active) {
-            const float x = lx + (float)ox;
-            const float y = ly + (float)oy;
-            tval = b2_sample_bilinear(P, W, H, x, y);
-            ix = 0.5f * (b2_sample_bilinear(P, W, H, x + 1.0f, y)
-                       - b2_sample_bilinear(P, W, H, x - 1.0f, y));
-            iy = 0.5f * (b2_sample_bilinear(P, W, H, x, y + 1.0f)
-                       - b2_sample_bilinear(P, W, H, x, y - 1.0f));
-        }
-        s_buf[0][tid] = ix * ix;
-        s_buf[1][tid] = ix * iy;
-        s_buf[2][tid] = iy * iy;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                s_buf[0][tid] += s_buf[0][tid + s];
-                s_buf[1][tid] += s_buf[1][tid + s];
-                s_buf[2][tid] += s_buf[2][tid + s];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            s_gxx = s_buf[0][0] + 1e-2f;
-            s_gxy = s_buf[1][0];
-            s_gyy = s_buf[2][0] + 1e-2f;
-            s_det = s_gxx * s_gyy - s_gxy * s_gxy;
-        }
-        __syncthreads();
-        if (s_det < 1e-2f) continue;
-
-        for (int it = 0; it < iters[lvl]; ++it) {
-            float bx = 0.0f, by = 0.0f;
-            if (active) {
-                const float x = lx + (float)ox + s_u;
-                const float y = ly + (float)oy + s_v;
-                const float err = b2_sample_bilinear(C, W, H, x, y) - tval;
-                bx = ix * err;
-                by = iy * err;
-            }
-            s_buf[3][tid] = bx;
-            s_buf[4][tid] = by;
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s) {
-                    s_buf[3][tid] += s_buf[3][tid + s];
-                    s_buf[4][tid] += s_buf[4][tid + s];
-                }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                const float sum_bx = -s_buf[3][0];
-                const float sum_by = -s_buf[4][0];
-                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
-                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
-                s_u += fminf(fmaxf(du, -8.0f), 8.0f);
-                s_v += fminf(fmaxf(dv, -8.0f), 8.0f);
-            }
-            __syncthreads();
-        }
-    }
-
-    const float qx = base_x + s_u;
-    const float qy = base_y + s_v;
-    if (qx < 8.0f || qx > (float)(w0 - 9) || qy < 8.0f || qy > (float)(h0 - 9)) {
-        if (tid == 0) {
-            pts_out[pid * 6 + 0] = base_x;
-            pts_out[pid * 6 + 1] = base_y;
-            pts_out[pid * 6 + 2] = qx;
-            pts_out[pid * 6 + 3] = qy;
-            pts_out[pid * 6 + 4] = 0.0f;
-            pts_out[pid * 6 + 5] = 10.0f;
-        }
-        return;
-    }
-
-    __shared__ float s_ub, s_vb;
-    if (tid == 0) { s_ub = -s_u; s_vb = -s_v; }
-    __syncthreads();
-
-    float cval = 0.0f, cix = 0.0f, ciy = 0.0f;
-    if (active) {
-        const float x = qx + (float)ox;
-        const float y = qy + (float)oy;
-        cval = b2_sample_bilinear(c0, w0, h0, x, y);
-        cix = 0.5f * (b2_sample_bilinear(c0, w0, h0, x + 1.0f, y)
-                    - b2_sample_bilinear(c0, w0, h0, x - 1.0f, y));
-        ciy = 0.5f * (b2_sample_bilinear(c0, w0, h0, x, y + 1.0f)
-                    - b2_sample_bilinear(c0, w0, h0, x, y - 1.0f));
-    }
-    s_buf[0][tid] = cix * cix;
-    s_buf[1][tid] = cix * ciy;
-    s_buf[2][tid] = ciy * ciy;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            s_buf[0][tid] += s_buf[0][tid + s];
-            s_buf[1][tid] += s_buf[1][tid + s];
-            s_buf[2][tid] += s_buf[2][tid + s];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        s_gxx = s_buf[0][0] + 1e-2f;
-        s_gxy = s_buf[1][0];
-        s_gyy = s_buf[2][0] + 1e-2f;
-        s_det = s_gxx * s_gyy - s_gxy * s_gxy;
-    }
-    __syncthreads();
-
-    if (s_det >= 1e-2f) {
-        for (int it = 0; it < 5; ++it) {
-            float bx = 0.0f, by = 0.0f;
-            if (active) {
-                const float x = qx + (float)ox + s_ub;
-                const float y = qy + (float)oy + s_vb;
-                const float err = b2_sample_bilinear(p0, w0, h0, x, y) - cval;
-                bx = cix * err;
-                by = ciy * err;
-            }
-            s_buf[3][tid] = bx;
-            s_buf[4][tid] = by;
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s) {
-                    s_buf[3][tid] += s_buf[3][tid + s];
-                    s_buf[4][tid] += s_buf[4][tid + s];
-                }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                const float sum_bx = -s_buf[3][0];
-                const float sum_by = -s_buf[4][0];
-                const float du = ( s_gyy * sum_bx - s_gxy * sum_by) / s_det;
-                const float dv = (-s_gxy * sum_bx + s_gxx * sum_by) / s_det;
-                s_ub += fminf(fmaxf(du, -6.0f), 6.0f);
-                s_vb += fminf(fmaxf(dv, -6.0f), 6.0f);
-            }
-            __syncthreads();
-        }
-    }
-
-    if (tid == 0) {
-        const float fb = hypotf(s_u + s_ub, s_v + s_vb);
-        const float ok = (s_det >= 1e-2f && isfinite(fb)) ? 1.0f : 0.0f;
-        pts_out[pid * 6 + 0] = base_x;
-        pts_out[pid * 6 + 1] = base_y;
-        pts_out[pid * 6 + 2] = qx;
-        pts_out[pid * 6 + 3] = qy;
-        pts_out[pid * 6 + 4] = ok;
-        pts_out[pid * 6 + 5] = fminf(fb, max_fb);
-    }
+    pyrlk_track_fb_impl<true>(p0, c0, w0, h0, p1, c1, w1, h1, p2, c2, w2, h2,
+                              cols, rows, min_grad, max_fb, pts_out);
 }
 
 extern "C" __global__ void compute_s4_sparse_accel_p90(
